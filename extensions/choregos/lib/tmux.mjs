@@ -218,7 +218,7 @@ export function capturePane(config, target, lines = 250) {
 export function isWorkflowManagedSession(session, { inventory, orchestratorPrefix, sessionPrefix } = {}) {
 	if (typeof session !== "string" || !session) return false;
 	const orchPrefix = orchestratorPrefix ?? "orch";
-	const runPrefix = sessionPrefix ?? "wf";
+	const runPrefix = sessionPrefix ?? "cg";
 	if (session.startsWith(`${orchPrefix}-`) || session.startsWith(`${runPrefix}-`)) return true;
 	const entry = inventory?.sessions?.find((s) => s.name === session);
 	return Boolean(entry?.wfRole);
@@ -272,7 +272,7 @@ export function readTailBytes(path, bytes = 8192) {
 }
 
 function writeCommandFile(content) {
-	const dir = join(tmpdir(), `wf-open-${process.pid}`);
+	const dir = join(tmpdir(), `choregos-open-${process.pid}`);
 	const file = join(dir, `open-${Date.now()}-${randomBytes(3).toString("hex")}.command`);
 	try {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });

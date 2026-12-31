@@ -9,10 +9,10 @@ The extension `choregos` provides the tools plus persisted run state. You are th
 
 ## Execution model: detached orchestrator (default)
 
-- By default `workflow_start` launches a **fully detached** interactive pi orchestrator in its own tmux session `orch-<runId>` (separate from the subagent run session `wf-<runId>`). The launching session acts only as a launcher: it returns immediately with the run id, `tmux attach -t orch-<runId>`, and viewer instructions. **Closing or killing the launcher session never disturbs the workflow.**
+- By default `workflow_start` launches a **fully detached** interactive pi orchestrator in its own tmux session `orch-<runId>` (separate from the subagent run session `cg-<runId>`). The launching session acts only as a launcher: it returns immediately with the run id, `tmux attach -t orch-<runId>`, and viewer instructions. **Closing or killing the launcher session never disturbs the workflow.**
 - Inside `orch-<runId>` (env `PI_WORKFLOW_DETACHED=1`), `workflow_start` attaches to the pre-created run, runs planner v1, and returns the plan for human approval.
 - **Inline mode** is the explicit fallback: pass `mode: "inline"` to `workflow_start`, or set `workflow.defaultMode = "inline"` in `~/.pi/agent/workflow.json` (also used automatically when `tmux.enabled = false`). The workflow then runs inside the current session.
-- From a shell, `wf <task>` launches the same detached orchestrator (`-a` attaches immediately, `-m` sets the orchestrator model, `-C` the working directory). Shell-launched runs are linked to run state from the first millisecond. Inline execution is available only from pi via `workflow_start` with `mode: "inline"`.
+- From a shell, `choregos <task>` launches the same detached orchestrator (`-a` attaches immediately, `-m` sets the orchestrator model, `-C` the working directory). Shell-launched runs are linked to run state from the first millisecond. Inline execution is available only from pi via `workflow_start` with `mode: "inline"`.
 
 ## Roles (configured in `~/.pi/agent/workflow.json`)
 
@@ -53,13 +53,13 @@ If the task is genuinely trivial — a typo, a one-line fix, a small doc/comment
 
 - `workflow_status` shows phase, counters, tmux windows, active step and next step (useful after a restart).
 - `workflow_recover` — when a run is stranded in `planning`/`implementing`/`auditing` (orchestrator crash, dead subagent pane), it checks whether the active step is still alive and rolls the phase back safely (`implementing` -> `approved`/`changes_requested`, `auditing` -> `implemented`, `planning` -> `blocked`/`awaiting_plan_approval`). Use `force_kill_step: true` to terminate a hung step first. Then continue from the recovered phase.
-- `workflow_resume` — revives a **dead orchestrator** for a run: reuses the exact pi session (`mode: "resume"`, default) or starts a clean conversation anchored on persisted artifacts (`mode: "fresh"`), optionally recovering the stalled step first. From a shell: `wf resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]`.
-- `workflow_abort` aborts the run; by default it kills the subagent session `wf-<runId>` and keeps `orch-<runId>` open (opt-in to kill the orchestrator too).
+- `workflow_resume` — revives a **dead orchestrator** for a run: reuses the exact pi session (`mode: "resume"`, default) or starts a clean conversation anchored on persisted artifacts (`mode: "fresh"`), optionally recovering the stalled step first. From a shell: `choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]`.
+- `workflow_abort` aborts the run; by default it kills the subagent session `cg-<runId>` and keeps `orch-<runId>` open (opt-in to kill the orchestrator too).
 
 ## Watching, inspecting and managing sessions
 
-- Each run gets tmux sessions: orchestrator `orch-<runId>` and subagents `wf-<runId>` (planner, worker, reviewer, auditor windows). Attach with `tmux attach -t <session>` (detach Ctrl-b d).
-- **Web viewer** (`wf ui`, or `/workflow-ui [open|status|stop]` in pi): a lightweight local dashboard (default http://127.0.0.1:7745) that discovers all workflow runs machine-wide, flags **stuck** steps and **dead orchestrators**, shows live tmux pane previews, and jumps straight into the right tmux session/window in one click ("Open in Terminal" / "Switch Active tmux Client"). From each card you can resume a dead orchestrator, recover a stalled step, send keys, or abort. `wf ls [--json]` prints the same status as a stuck-first table in the shell.
+- Each run gets tmux sessions: orchestrator `orch-<runId>` and subagents `cg-<runId>` (planner, worker, reviewer, auditor windows). Attach with `tmux attach -t <session>` (detach Ctrl-b d).
+- **Theatron** web viewer (`choregos ui`, or `/workflow-ui [open|status|stop]` in pi): a lightweight local dashboard (default http://127.0.0.1:7745) that discovers all workflow runs machine-wide, flags **stuck** steps and **dead orchestrators**, shows live tmux pane previews, and jumps straight into the right tmux session/window in one click ("Open in Terminal" / "Switch Active tmux Client"). From each card you can resume a dead orchestrator, recover a stalled step, send keys, or abort. `choregos ls [--json]` prints the same status as a stuck-first table in the shell.
 - Viewer config under `viewer` in `~/.pi/agent/workflow.json`: `host` (default `127.0.0.1`), `port` (default 7745), `stallThresholdSeconds` (default 180), `terminal` (`auto|terminal|iterm|ghostty|tmux-switch`), plus `allowedHosts` and `authToken` for non-localhost/Tailscale exposure (e.g. `"host": "100.x.y.z"`, `"allowedHosts": ["<tailscale-ip-or-dns>"]`; a random token is generated per launch and required for all requests when bound non-localhost).
 - Artifacts: `~/.pi/agent/workflow-runs/<project>-<hash>/<runId>/` (configurable via `workflow.runsDir`) — `state.json`, `events.jsonl`, `task.md`, `plan.md`, `spec.md`, `plans/`, `workers/cycle-N/` (prompt, summary, diff, reviews), `audits/audit-N/`, `orchestrator/` (run scripts, pi sessions).
 

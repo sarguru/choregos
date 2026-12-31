@@ -2,7 +2,7 @@
  * Shared, pure-ESM run-state helpers for the choregos extension.
  *
  * Used by both the TypeScript extension modules (via jiti) and the standalone
- * Node web viewer / CLI (`web/*.mjs`, `bin/wf`). Zero dependencies.
+ * Node web viewer / CLI (`web/*.mjs`, `bin/choregos`). Zero dependencies.
  */
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
@@ -51,7 +51,7 @@ export function sanitizeTmuxName(value) {
 		.replace(/[^A-Za-z0-9_-]/g, "-")
 		.replace(/-+/g, "-")
 		.slice(0, 48)
-		.replace(/^-+|-+$/g, "") || "wf";
+		.replace(/^-+|-+$/g, "") || "cg";
 }
 
 /** Root directory holding all workflow runs (configurable; ~ expands to home). */
@@ -181,7 +181,7 @@ export async function createRun(cwd, config, task, runId, opts = {}) {
 		throw new Error(`Workflow run "${id}" already exists at ${runDir}`);
 	}
 	await mkdir(runDir, { recursive: true });
-	const sessionPrefix = sanitizeTmuxName(config.tmux?.sessionPrefix || "wf");
+	const sessionPrefix = sanitizeTmuxName(config.tmux?.sessionPrefix || "cg");
 	const orchestratorPrefix = sanitizeTmuxName(config.tmux?.orchestratorPrefix || "orch");
 	const state = {
 		version: 1,

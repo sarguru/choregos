@@ -548,7 +548,7 @@ test("/api/tmux/kill stepPidPath containment: only step.pid/orch.pid inside runs
 		(await httpRequest(info.port, "/api/tmux/kill", {
 			method: "POST",
 			headers: { "X-WF-Token": viewer.token },
-			body: { targets: [{ session: "wf-run-x", stepPidPath: outsidePidPath }] },
+			body: { targets: [{ session: "cg-run-x", stepPidPath: outsidePidPath }] },
 		})).status,
 		403,
 	);
@@ -557,7 +557,7 @@ test("/api/tmux/kill stepPidPath containment: only step.pid/orch.pid inside runs
 		(await httpRequest(info.port, "/api/tmux/kill", {
 			method: "POST",
 			headers: { "X-WF-Token": viewer.token },
-			body: { targets: [{ session: "wf-run-x", stepPidPath: wrongName }] },
+			body: { targets: [{ session: "cg-run-x", stepPidPath: wrongName }] },
 		})).status,
 		403,
 	);
@@ -566,7 +566,7 @@ test("/api/tmux/kill stepPidPath containment: only step.pid/orch.pid inside runs
 		(await httpRequest(info.port, "/api/tmux/kill", {
 			method: "POST",
 			headers: { "X-WF-Token": viewer.token },
-			body: { targets: [{ session: "wf-run-x", stepPidPath: join(runs, "proj-1111aaaa", "run-x", "missing.pid") }] },
+			body: { targets: [{ session: "cg-run-x", stepPidPath: join(runs, "proj-1111aaaa", "run-x", "missing.pid") }] },
 		})).status,
 		403,
 	);
@@ -574,7 +574,7 @@ test("/api/tmux/kill stepPidPath containment: only step.pid/orch.pid inside runs
 	const ok = await httpRequest(info.port, "/api/tmux/kill", {
 		method: "POST",
 		headers: { "X-WF-Token": viewer.token },
-		body: { targets: [{ session: "wf-run-x", stepPidPath: goodPidPath }] },
+		body: { targets: [{ session: "cg-run-x", stepPidPath: goodPidPath }] },
 	});
 	assert.equal(ok.status, 200);
 });

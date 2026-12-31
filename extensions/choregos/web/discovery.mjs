@@ -1,5 +1,5 @@
 /**
- * Machine-wide workflow discovery for the choregos web viewer.
+ * Machine-wide workflow discovery for the choregos Theatron web viewer.
  *
  * Scans every <runsRoot>/<projectKey>/<runId>/state.json plus step artifacts,
  * cross-references a batched tmux inventory, and classifies each run with a
@@ -158,14 +158,14 @@ export async function discoverWorkflows(opts = {}) {
 		}
 	}
 
-	// Unlinked workflow tmux sessions (orch-*/wf-* or @wf_role-tagged) with no matching run.
+	// Unlinked workflow tmux sessions (orch-*/cg-* or @wf_role-tagged) with no matching run.
 	const knownSessions = new Set();
 	for (const run of runs) {
 		if (run.tmuxSession) knownSessions.add(run.tmuxSession);
 		if (run.orchestrator?.tmuxSession) knownSessions.add(run.orchestrator.tmuxSession);
 	}
 	const orchPrefix = config.tmux?.orchestratorPrefix ?? "orch";
-	const runPrefix = config.tmux?.sessionPrefix ?? "wf";
+	const runPrefix = config.tmux?.sessionPrefix ?? "cg";
 	const unlinkedSessions = (inventory.sessions ?? [])
 		.filter((s) => !knownSessions.has(s.name))
 		.filter((s) => s.wfRole || s.name.startsWith(`${orchPrefix}-`) || s.name.startsWith(`${runPrefix}-`))

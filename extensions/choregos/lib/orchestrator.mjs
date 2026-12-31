@@ -148,7 +148,7 @@ export PI_WORKFLOW_RUN_DIR=${shQuote(runDir)}
 export PI_WORKFLOW_ORCH_SESSION=${shQuote(orchSession ?? "")}
 echo $$ > ${shQuote(join(orchDir, "orch.pid"))}
 mkdir -p ${shQuote(sessionDir)}
-exec ${shQuote(piBin)} --model ${shQuote(model)} --session-dir ${shQuote(sessionDir)} --session-id ${shQuote(sessionId)} --name ${shQuote(`wf:${runId}`)}${extraArgs.map((a) => ` ${shQuote(a)}`).join("")} --append-system-prompt ${shQuote(ORCHESTRATOR_PROMPT_PATH)} -- "$(cat ${shQuote(promptFile)})"
+exec ${shQuote(piBin)} --model ${shQuote(model)} --session-dir ${shQuote(sessionDir)} --session-id ${shQuote(sessionId)} --name ${shQuote(`choregos:${runId}`)}${extraArgs.map((a) => ` ${shQuote(a)}`).join("")} --append-system-prompt ${shQuote(ORCHESTRATOR_PROMPT_PATH)} -- "$(cat ${shQuote(promptFile)})"
 `;
 }
 
@@ -549,7 +549,7 @@ export async function recoverRunOnDisk({ config, runDir, forceKillStep = false }
 
 /**
  * Abort a run on disk. Default scope kills the subagent tmux session
- * (wf-<runId>) but keeps the orchestrator (orch-<runId>) so the user can
+ * (cg-<runId>) but keeps the orchestrator (orch-<runId>) so the user can
  * inspect/continue; killOrchestrator=true terminates both.
  */
 export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrchestrator = false } = {}) {

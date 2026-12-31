@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Workflow Viewer — choregos</title>
+<title>Theatron — choregos</title>
 <style>
   :root {
     --bg: #0d1117; --panel: #161b22; --panel2: #1c2129; --border: #30363d;
@@ -71,7 +71,7 @@
 </head>
 <body>
 <header>
-  <h1>⧉ Workflow Viewer</h1>
+  <h1>⧉ Theatron</h1>
   <div class="filters" id="filters"></div>
   <input id="search" placeholder="Search… ( / )" autocomplete="off" />
   <span id="sseStatus">connecting…</span>
@@ -247,7 +247,7 @@ function renderCard(run) {
   const actions = el("div", { class: "actions" },
     run.primaryTmuxTarget ? el("button", { onclick: () => tmuxOpen(run.primaryTmuxTarget.split(":")[0], run.primaryTmuxTarget.includes(":") ? run.primaryTmuxTarget.split(":")[1] : undefined) },
       // Match against the run's ACTUAL subagent session name (tmux.sessionPrefix
-      // may be customized, so a hardcoded "wf-" prefix check mislabels targets).
+      // may be customized, so a hardcoded "cg-" prefix check mislabels targets).
       ACTIVE_PHASES.has(run.phase) && isAgentWindowTarget(run) ? "Open Agent Window" : "Open Orchestrator") : null,
     run.secondaryTmuxTarget ? el("button", { onclick: () => tmuxOpen(run.secondaryTmuxTarget) }, "Orchestrator") : null,
     run.canResumeOrchestrator ? el("button", { onclick: () => resumeOrchestrator(run, "resume") }, "Resume Orchestrator") : null,

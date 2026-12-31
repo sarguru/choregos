@@ -65,7 +65,7 @@ test("createRun supports initializing phase for detached launches", async () => 
 	const { runDir, state: st } = await state.createRun(cwd, config, "task", "init-1", { phase: "initializing" });
 	assert.equal(st.phase, "initializing");
 	assert.equal(st.orchestrator.tmuxSession, "orch-init-1");
-	assert.equal(st.tmuxSession, "wf-init-1");
+	assert.equal(st.tmuxSession, "cg-init-1");
 	cleanupDir(cwd);
 });
 
@@ -232,7 +232,7 @@ test("abortRunOnDisk: default keeps orchestrator, killOrchestrator kills both", 
 	assert.equal(st.phase, "aborted");
 	assert.equal(st.activeStep, null);
 	let log = await readFile(tmuxLog, "utf8");
-	assert.match(log, /kill-session -t =wf-ab-1/);
+	assert.match(log, /kill-session -t =cg-ab-1/);
 	assert.doesNotMatch(log, /kill-session -t =orch-ab-1/, "default abort must NOT kill the orchestrator");
 	assert.deepEqual(result.killed, { tmux: true, orchestrator: false });
 

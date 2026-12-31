@@ -339,7 +339,7 @@ export async function runReviewer(opts: ReviewerRunOptions): Promise<ReviewerRun
 function nextHint(state: RunState, config: WorkflowConfig): string {
 	switch (state.phase) {
 		case "initializing":
-			return `Run is initializing; the detached orchestrator should call workflow_start(run_id="${state.runId}") shortly. Check with workflow_status or the web viewer (wf ui).`;
+			return `Run is initializing; the detached orchestrator should call workflow_start(run_id="${state.runId}") shortly. Check with workflow_status or the web viewer (choregos ui).`;
 		case "awaiting_plan_approval":
 			return `Present the plan to the user and ask for 👍 approval or feedback. On feedback call workflow_revise_plan; only after explicit user approval call workflow_approve_plan.`;
 		case "approved":
@@ -556,12 +556,12 @@ export async function startWorkflow(opts: {
 			tmuxSession: spawned.orchestratorSession,
 			orchestratorSession: spawned.orchestratorSession,
 			attachCommand: spawned.attachCommand,
-			viewerCommand: `wf ui  (http://${viewerHost}:${viewerPort})`,
+			viewerCommand: `choregos ui  (http://${viewerHost}:${viewerPort})`,
 			nextHint:
 				`The orchestrator is running detached in tmux session ${spawned.orchestratorSession}. ` +
 				`Attach with: ${spawned.attachCommand} (detach: Ctrl-b d). ` +
 				`It will call workflow_start for run ${state.runId}, produce plan v1, and wait for your approval there. ` +
-				`Closing this launcher session does NOT disturb it. Manage all runs in the browser with: wf ui`,
+				`Closing this launcher session does NOT disturb it. Manage all runs in the browser with: choregos ui`,
 		};
 	}
 

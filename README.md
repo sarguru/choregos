@@ -1,13 +1,13 @@
 # choregos
 
-A [pi](https://pi.dev) extension + skill that implements a human-in-the-loop, multi-agent development workflow with bounded loops — driven by a **detached, resumable orchestrator** and manageable from a lightweight local **web viewer**.
+A [pi](https://pi.dev) extension + skill that implements a human-in-the-loop, multi-agent development workflow with bounded loops — driven by a **detached, resumable orchestrator** and manageable from a lightweight local **web viewer (Theatron)**.
 
 - **planner** (most capable model) researches the repo and produces a plan with **spec + testing scenarios**.
 - **human approval loop** in the orchestrator session: revise until you approve; the approved spec is hash-locked.
 - **worker** subagent implements the approved spec in tmux and runs its own **fresh-context reviewer** loop.
 - **senior auditor** (fresh context, most capable model) independently audits spec compliance + quality and returns `APPROVE`/`REJECT` with required changes.
 - **detached orchestrator**: the launcher pi session spawns `orch-<runId>` in its own tmux session and returns immediately — closing the launcher never disturbs the workflow.
-- **web viewer** (`wf ui`): machine-wide triage dashboard that detects stuck steps / dead orchestrators and jumps straight to the right tmux session/window in one click.
+- **Theatron** web viewer (`choregos ui`): machine-wide triage dashboard that detects stuck steps / dead orchestrators and jumps straight to the right tmux session/window in one click.
 - **bounded loops** at every level (`maxPlanRevisions`, `maxWorkerReviewCycles`, `maxAuditCycles`, `maxWorkerRestarts`, per-role `timeoutMinutes`); limit hits escalate to you.
 
 ## Installation
@@ -26,8 +26,8 @@ The package manifest registers the extension and skill automatically. Then:
 # Example config (edit roles/models to match your setup)
 cp <installed-package>/examples/workflow.json ~/.pi/agent/workflow.json
 
-# Optional: put the `wf` CLI on your PATH (symlink to the installed package's bin/wf)
-ln -sf <installed-package>/extensions/choregos/bin/wf ~/.local/bin/wf
+# Optional: put the `choregos` CLI on your PATH (symlink to the installed package's bin/choregos)
+ln -sf <installed-package>/extensions/choregos/bin/choregos ~/.local/bin/choregos
 ```
 
 `pi list` shows the installed package path. You can also install from a local clone with `pi install ./choregos`.
@@ -40,7 +40,7 @@ mkdir -p ~/.pi/agent/extensions ~/.pi/agent/skills
 cp -R choregos/extensions/choregos ~/.pi/agent/extensions/
 cp -R choregos/skills/choregos ~/.pi/agent/skills/
 cp choregos/examples/workflow.json ~/.pi/agent/workflow.json
-ln -sf ~/.pi/agent/extensions/choregos/bin/wf ~/.local/bin/wf
+ln -sf ~/.pi/agent/extensions/choregos/bin/choregos ~/.local/bin/choregos
 ```
 
 Start (or `/reload`) pi and verify the `workflow_*` tools, `/workflow` commands, and the `choregos` skill are available.
@@ -53,10 +53,10 @@ Config lives at `~/.pi/agent/workflow.json` (optional project overrides in `<rep
 
 By default (`workflow.defaultMode = "detached"`) the pi session where you type a task acts only as a **launcher**:
 
-1. `workflow_start` (or `/workflow <task>`, or `wf <task>`) creates the run and spawns a **fully detached** interactive pi orchestrator in its own tmux session `orch-<runId>`.
+1. `workflow_start` (or `/workflow <task>`, or `choregos <task>`) creates the run and spawns a **fully detached** interactive pi orchestrator in its own tmux session `orch-<runId>`.
 2. The launcher returns immediately with the run id, `tmux attach -t orch-<runId>`, and viewer instructions. **Closing or killing the launcher session never disturbs the workflow** (the orchestrator runs inside the tmux server's process tree with zero inherited fds/TTYs).
 3. Inside `orch-<runId>` the orchestrator attaches to the run, runs the planner, presents the plan for your approval, then drives implement -> audit -> done.
-4. If the orchestrator dies (crash, killed pane), the run is detected as **stuck** and can be revived with `workflow_resume` / `wf resume <runId>` — reusing the exact pi conversation (`--session-dir/--session-id`) or starting fresh (`mode: "fresh"`).
+4. If the orchestrator dies (crash, killed pane), the run is detected as **stuck** and can be revived with `workflow_resume` / `choregos resume <runId>` — reusing the exact pi conversation (`--session-dir/--session-id`) or starting fresh (`mode: "fresh"`).
 
 **Inline mode** remains available: pass `mode: "inline"` to `workflow_start`, set `workflow.defaultMode = "inline"`, or disable tmux (`tmux.enabled = false` forces inline automatically).
 
@@ -65,7 +65,7 @@ By default (`workflow.defaultMode = "detached"`) the pi session where you type a
 | Role | Default | Runs in | Purpose |
 |---|---|---|---|
 | orchestrator | `pi` + `deepseek-direct/deepseek-flash` | detached tmux session `orch-<runId>` | talks to you, drives the workflow tools, enforces human approval |
-| planner | `agy` + `gemini-4-neon-xhigh` | tmux window `plan-vN` in `wf-<runId>` | researches the repo, produces plan + spec + testing scenarios |
+| planner | `agy` + `gemini-4-neon-xhigh` | tmux window `plan-vN` in `cg-<runId>` | researches the repo, produces plan + spec + testing scenarios |
 | worker | `pi` + `omlx/Qwen4-35B-A3B-oQ4e-mtp` | tmux window `worker-cN` | implements the approved spec, has a `request_review` tool |
 | reviewer | `pi` + `omlx/Qwen4-35B-A3B-oQ4e-mtp` | tmux window `review-cN-M` | fresh-context review launched by the worker (spec + diff + summary only) |
 | auditor | `agy` + `gemini-4-neon-xhigh` | tmux window `audit-N` | independent audit of spec compliance + quality, returns APPROVE/REJECT |
@@ -99,28 +99,28 @@ Artifacts per run: `state.json`, `events.jsonl`, `task.md`, `plan.md`, `spec.md`
 ## Recovery & stuck-session management
 
 - `workflow_recover` / **Recover Active Step** in the viewer: rolls a stranded run back from `planning`/`implementing`/`auditing` to the correct preceding phase (optionally force-killing a hung step first).
-- `workflow_resume` / `wf resume <runId>` / **Resume Orchestrator** in the viewer: revives a dead orchestrator in place (`tmux respawn-pane`, same pi session id) or in a fresh session (`orch-<runId>-rN`).
-- `workflow_abort` kills the run; default scope kills the subagent session `wf-<runId>` and keeps `orch-<runId>` open (opt-in checkbox / `killOrchestrator: true` kills both).
+- `workflow_resume` / `choregos resume <runId>` / **Resume Orchestrator** in the viewer: revives a dead orchestrator in place (`tmux respawn-pane`, same pi session id) or in a fresh session (`orch-<runId>-rN`).
+- `workflow_abort` kills the run; default scope kills the subagent session `cg-<runId>` and keeps `orch-<runId>` open (opt-in checkbox / `killOrchestrator: true` kills both).
 
-## Web viewer (`wf ui`)
+## Theatron — web viewer (`choregos ui`)
 
 A zero-dependency local dashboard (default `http://127.0.0.1:7745`) that discovers **all** workflow runs machine-wide:
 
 - Health classification (`stuck` / `needs_input` / `running` / `done`/`aborted`) with exact reasons: dead orchestrator, dead step pane, silent logs past `viewer.stallThresholdSeconds`, awaiting approval.
 - Urgency-sorted cards with live 3-line previews, one-click **Open Orchestrator** / **Open Agent Window** (native Terminal.app jump via tmux TTY matching, with iTerm/Ghostty/tmux-switch options), **Copy `tmux attach`**, **Resume Orchestrator**.
 - Slide-out inspector: live ANSI pane view with send-keys (Enter/Ctrl-C/Escape), Plan/Spec/Diff/Audit/Logs/Timeline artifact tabs, recovery & abort controls, bulk lingering-tmux cleanup.
-- `wf ls [--json]` prints the same triage table in the shell; `/workflow-ui [open|status|stop]` manages the server from pi.
+- `choregos ls [--json]` prints the same triage table in the shell; `/workflow-ui [open|status|stop]` manages the server from pi.
 
 **Tailscale / non-localhost exposure**: set `viewer.host` to your Tailscale IP/DNS (and optionally `viewer.allowedHosts`). When bound non-localhost, every endpoint except `/api/health` requires the server token (`X-WF-Token`, `Authorization: Bearer`, cookie, or `?token=` bootstrap redirect); a random 32-byte token is generated per launch unless `viewer.authToken` is set. The startup URL with token is printed.
 
 ## Usage
 
 - In pi: give a development task (the skill + tool guidelines route it to the workflow), or run `/workflow <task>`. `/workflow` with no args shows status.
-- From a shell: `wf [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>` launches the detached orchestrator (`-a` attaches immediately). Inline execution is only available from pi via `workflow_start` with `mode: "inline"`.
-- `wf resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]` revives a dead orchestrator.
-- `wf ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]` manages the viewer.
-- `wf ls [--json]` shows machine-wide status, stuck-first.
-- Attach to watch subagents: `tmux attach -t wf-<runId>` (detach: `Ctrl-b d`). The orchestrator lives in `tmux attach -t orch-<runId>`.
+- From a shell: `choregos [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>` launches the detached orchestrator (`-a` attaches immediately). Inline execution is only available from pi via `workflow_start` with `mode: "inline"`.
+- `choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]` revives a dead orchestrator.
+- `choregos ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]` manages the viewer.
+- `choregos ls [--json]` shows machine-wide status, stuck-first.
+- Attach to watch subagents: `tmux attach -t cg-<runId>` (detach: `Ctrl-b d`). The orchestrator lives in `tmux attach -t orch-<runId>`.
 
 ## Tools
 
@@ -143,8 +143,8 @@ extensions/choregos/
     workflow.ts                      high-level state machine: start/revise/approve/implement/audit/status/recover/abort
     streamfmt.mjs                    live progress formatter shown in tmux windows
   web/
-    cli.mjs, discovery.mjs, server.mjs, ui.html   wf launcher, machine-wide discovery, HTTP+SSE viewer, dashboard
-  bin/wf                   shell entry point (`wf` CLI)
+    cli.mjs, discovery.mjs, server.mjs, ui.html   choregos launcher, machine-wide discovery, HTTP+SSE Theatron server, dashboard
+  bin/choregos               shell entry point (`choregos` CLI)
   test/                    zero-dependency tests (node:test)
 skills/choregos/SKILL.md   pi skill/instructions for the workflow
 examples/workflow.json                  sanitized example config

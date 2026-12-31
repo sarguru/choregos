@@ -1,5 +1,5 @@
 /**
- * Lightweight HTTP + SSE server for the choregos web viewer.
+ * Lightweight HTTP + SSE server for the choregos Theatron web viewer.
  *
  * Zero dependencies (node:http). Default bind 127.0.0.1:7745; configurable for
  * Tailscale/non-localhost exposure with mandatory token auth. Singleton lockfile
@@ -484,7 +484,7 @@ export function createViewerServer(options = {}) {
 				const guardOpts = {
 					inventory,
 					orchestratorPrefix: config.tmux?.orchestratorPrefix ?? "orch",
-					sessionPrefix: config.tmux?.sessionPrefix ?? "wf",
+					sessionPrefix: config.tmux?.sessionPrefix ?? "cg",
 				};
 				const runsRootDir = resolve(runsRoot(process.cwd(), config));
 				// realpath the root as well: on macOS tmpdir lives under /var which is
@@ -632,7 +632,7 @@ function guardTmuxTarget(config, target) {
 	const guardOpts = {
 		inventory,
 		orchestratorPrefix: config.tmux?.orchestratorPrefix ?? "orch",
-		sessionPrefix: config.tmux?.sessionPrefix ?? "wf",
+		sessionPrefix: config.tmux?.sessionPrefix ?? "cg",
 	};
 	let session = parsed.session;
 	// Bare pane targets ("%M"): resolve the owning session from the inventory.
@@ -645,7 +645,7 @@ function guardTmuxTarget(config, target) {
 		return { ok: false, error: "Forbidden: session is not workflow-managed" };
 	}
 	// Explicit @N window / %M pane ids must belong to a workflow-managed session
-	// in the live inventory (blocks "wf-fake:%99" style cross-session targeting).
+	// in the live inventory (blocks "cg-fake:%99" style cross-session targeting).
 	if (parsed.window?.startsWith("@")) {
 		const win = (inventory.windows ?? []).find((w) => w.windowId === parsed.window);
 		if (!win || win.sessionName !== session) {

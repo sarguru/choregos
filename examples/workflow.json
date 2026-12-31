@@ -68,7 +68,7 @@
   },
   "tmux": {
     "enabled": true,
-    "sessionPrefix": "wf",
+    "sessionPrefix": "cg",
     "orchestratorPrefix": "orch",
     "remainOnExit": false
   },

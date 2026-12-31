@@ -406,12 +406,12 @@ cd ${shQuote(opts.cwd)} || exit 1
 export PATH=${shQuote(pathEntries.join(":"))}
 ${envExports.join("\n")}
 echo $$ > ${shQuote(pidPath)}
-echo ${shQuote(`[wf] step ${opts.stepId} role=${opts.roleName} model=${opts.role.model} started in ${opts.cwd}`)}
-echo ${shQuote(`[wf] logs: ${opts.stepDir}`)}
+echo ${shQuote(`[choregos] step ${opts.stepId} role=${opts.roleName} model=${opts.role.model} started in ${opts.cwd}`)}
+echo ${shQuote(`[choregos] logs: ${opts.stepDir}`)}
 ${invocation} 2> ${shQuote(stderrPath)} | ${shQuote(nodeBin)} ${shQuote(STREAMFMT_PATH)} --raw ${shQuote(rawPath)} --pretty ${shQuote(prettyPath)}
 code=\${PIPESTATUS[0]}
 echo "$code" > ${shQuote(`${exitPath}.tmp`)} && mv ${shQuote(`${exitPath}.tmp`)} ${shQuote(exitPath)}
-echo "[wf] step ${opts.stepId} finished exit=$code"
+echo "[choregos] step ${opts.stepId} finished exit=$code"
 exit $code
 `;
 	await writeFile(runScriptPath, script, "utf8");

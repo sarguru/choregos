@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
- * Unified wf CLI for the choregos.
+ * Unified choregos CLI.
  *
- *   wf [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>
+ *   choregos [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>
  *       Start a workflow. Default: detached orchestrator in tmux (orch-<runId>),
  *       linked to state.json from millisecond zero. -a attaches immediately.
- *   wf resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]
+ *   choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]
  *       Resume a dead orchestrator (searches all projects when -C is omitted).
- *   wf ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]
- *       Manage the lightweight web viewer.
- *   wf ls [--json]
+ *   choregos ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]
+ *       Manage Theatron, the lightweight web viewer.
+ *   choregos ls [--json]
  *       Machine-wide workflow status table, stuck-first.
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -26,27 +26,27 @@ import { createViewerServer, viewerStatus } from "./server.mjs";
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 
 function printHelp() {
-	console.log(`wf — orchestrated workflow launcher
+	console.log(`choregos — orchestrated workflow launcher
 
 Usage:
-  wf [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>
+  choregos [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>
       Start a workflow (default: detached orchestrator in tmux orch-<runId>).
       -m, --model MODEL    Orchestrator pi model
       -C, --cwd DIR        Working directory (default: current directory)
       -n, --name NAME      Orchestrator tmux session name (default: orch-<runId>)
       -a, --attach         Attach to the orchestrator tmux session after launching
 
-  wf resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]
+  choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]
       Resume a dead orchestrator. -f/--fresh starts a clean pi conversation.
       (Inline execution is available from pi via /workflow with mode "inline".)
 
-  wf ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]
-      Manage the web viewer (default http://127.0.0.1:7745).
+  choregos ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]
+      Manage Theatron, the web viewer (default http://127.0.0.1:7745).
 
-  wf ls [--json]
+  choregos ls [--json]
       Show all workflow runs machine-wide, stuck-first.
 
-  wf help | --help
+  choregos help | --help
       Show this help.`);
 }
 
@@ -66,7 +66,7 @@ function parseFlags(argv, known) {
 				flags[match.key] = true;
 			} else {
 				const value = argv[++i];
-				if (value === undefined) throw new Error(`wf: missing value for ${arg}`);
+				if (value === undefined) throw new Error(`choregos: missing value for ${arg}`);
 				flags[match.key] = value;
 			}
 			continue;
@@ -85,12 +85,12 @@ async function cmdStart(argv) {
 	]);
 	const task = positional.join(" ").trim();
 	if (!task) {
-		console.error("usage: wf [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>");
+		console.error("usage: choregos [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>");
 		process.exit(2);
 	}
 	const cwd = resolve(flags.cwd ?? process.cwd());
 	if (!existsSync(cwd)) {
-		console.error(`wf: directory not found: ${cwd}`);
+		console.error(`choregos: directory not found: ${cwd}`);
 		process.exit(2);
 	}
 	const { config, warnings } = await loadConfig(cwd, false);
@@ -101,7 +101,7 @@ async function cmdStart(argv) {
 	try {
 		tmuxBin = resolveTmuxBin(config);
 	} catch (error) {
-		console.error(`wf: ${error.message}`);
+		console.error(`choregos: ${error.message}`);
 		process.exit(1);
 	}
 
@@ -112,8 +112,8 @@ async function cmdStart(argv) {
 	console.log(`Orchestrator model: ${spawned.model}`);
 	console.log(`Run artifacts: ${runDir}`);
 	console.log(`Attach orchestrator: ${spawned.attachCommand}   (detach: Ctrl-b d)`);
-	console.log(`Web viewer: wf ui  (http://${config.viewer?.host ?? "127.0.0.1"}:${config.viewer?.port ?? 7745})`);
-	console.log(`Status table: wf ls`);
+	console.log(`Web viewer: choregos ui  (http://${config.viewer?.host ?? "127.0.0.1"}:${config.viewer?.port ?? 7745})`);
+	console.log(`Status table: choregos ls`);
 	if (flags.attach) {
 		const { execFileSync } = await import("node:child_process");
 		try {
@@ -133,7 +133,7 @@ async function cmdResume(argv) {
 	]);
 	const runId = positional[0];
 	if (!runId) {
-		console.error("usage: wf resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]");
+		console.error("usage: choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]");
 		process.exit(2);
 	}
 	const cwd = resolve(flags.cwd ?? process.cwd());
@@ -142,7 +142,7 @@ async function cmdResume(argv) {
 	if (flags.cwd) {
 		const { projectRunsDir, isSafeRunId } = await import("../lib/state-core.mjs");
 		if (!isSafeRunId(runId)) {
-			console.error(`wf: invalid run ID "${runId}"`);
+			console.error(`choregos: invalid run ID "${runId}"`);
 			process.exit(2);
 		}
 		const candidate = resolve(projectRunsDir(cwd, config), runId);
@@ -151,7 +151,7 @@ async function cmdResume(argv) {
 		runDir = await findRunDirById(runsRoot(cwd, config), runId);
 	}
 	if (!runDir) {
-		console.error(`wf: no workflow run "${runId}" found${flags.cwd ? "" : " under " + runsRoot(cwd, config)}`);
+		console.error(`choregos: no workflow run "${runId}" found${flags.cwd ? "" : " under " + runsRoot(cwd, config)}`);
 		process.exit(1);
 	}
 	const result = await resumeOrchestrator({
@@ -161,7 +161,7 @@ async function cmdResume(argv) {
 		modelOverride: flags.model,
 	});
 	if (!result.ok) {
-		console.error(`wf resume failed: ${result.error}`);
+		console.error(`choregos resume failed: ${result.error}`);
 		process.exit(1);
 	}
 	console.log(`Resumed orchestrator for run ${runId} (mode=${result.mode}, resumedCount=${result.resumedCount})`);
@@ -190,7 +190,7 @@ async function cmdUi(argv) {
 	if (flags.port) {
 		const parsed = Number.parseInt(flags.port, 10);
 		if (!Number.isInteger(parsed) || String(parsed) !== String(flags.port).trim() || parsed < 1 || parsed > 65535) {
-			console.error(`wf ui: --port must be an integer 1..65535 (got "${flags.port}")`);
+			console.error(`choregos ui: --port must be an integer 1..65535 (got "${flags.port}")`);
 			process.exit(2);
 		}
 		config.viewer.port = parsed;
@@ -203,10 +203,10 @@ async function cmdUi(argv) {
 			console.log(`Viewer running: pid ${status.pid} at ${status.url}`);
 			console.log(`Authenticated URL: ${viewerUrl(status)}`);
 		} else if (status.lockPresent) {
-			console.error("Viewer is not running but a stale lock exists (delete <runsRoot>/.viewer.json if needed). Start it with: wf ui");
+			console.error("Viewer is not running but a stale lock exists (delete <runsRoot>/.viewer.json if needed). Start it with: choregos ui");
 			process.exit(1);
 		} else {
-			console.log("Viewer is not running. Start it with: wf ui");
+			console.log("Viewer is not running. Start it with: choregos ui");
 			process.exit(0);
 		}
 		return;
@@ -250,7 +250,7 @@ async function cmdUi(argv) {
 			}
 			await new Promise((r) => setTimeout(r, 100));
 		}
-		console.error("wf ui: background viewer failed to start (check logs)");
+		console.error("choregos ui: background viewer failed to start (check logs)");
 		process.exit(1);
 	}
 
@@ -262,7 +262,7 @@ async function cmdUi(argv) {
 
 	const viewer = createViewerServer({ config });
 	const info = await viewer.start();
-	console.log(`Workflow viewer: ${info.url}`);
+	console.log(`Theatron viewer: ${info.url}`);
 	if (viewer.remoteMode) {
 		console.log(`Authenticated URL: ${info.authenticatedUrl}`);
 	}
@@ -364,7 +364,7 @@ export async function cliMain(argv = process.argv.slice(2)) {
 const invokedPath = process.argv[1] ? resolve(process.argv[1]) : "";
 if (invokedPath === resolve(THIS_DIR, "cli.mjs")) {
 	cliMain().catch((error) => {
-		console.error(`wf: ${error instanceof Error ? error.message : String(error)}`);
+		console.error(`choregos: ${error instanceof Error ? error.message : String(error)}`);
 		process.exit(1);
 	});
 }

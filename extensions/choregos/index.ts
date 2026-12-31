@@ -351,7 +351,7 @@ The orchestrator is running in its own tmux session, independent of this launche
 - Attach to talk to it: \`${result.attachCommand}\` (detach: Ctrl-b d)
 - It will run the planner for plan v1 and wait for your approval THERE.
 - Manage/monitor all runs in the browser: \`${result.viewerCommand}\`
-- Machine-wide status table: \`wf ls\`
+- Machine-wide status table: \`choregos ls\`
 
 You can close this launcher session now.`;
 				return { content: [{ type: "text", text }], details };
@@ -659,7 +659,7 @@ ${nextStep}`;
 		name: "workflow_abort",
 		label: "Workflow Abort",
 		description:
-			"Abort the current workflow run. By default kills the subagent tmux session (wf-<runId>) but keeps the detached orchestrator (orch-<runId>) for inspection; pass kill_orchestrator=true to terminate both.",
+			"Abort the current workflow run. By default kills the subagent tmux session (cg-<runId>) but keeps the detached orchestrator (orch-<runId>) for inspection; pass kill_orchestrator=true to terminate both.",
 		promptSnippet: "Abort the current workflow run (kills subagent tmux by default, keeps orchestrator)",
 		parameters: Type.Object({
 			run_id: runIdParam,
@@ -776,7 +776,7 @@ ${nextStep}`;
 				return;
 			}
 			pi.sendUserMessage(
-				`Run the orchestrated workflow for the following task.\n\nTask:\n${task}\n\nCall workflow_start now (default detached mode spawns an orchestrator in its own tmux session orch-<runId>; report the attach command and \`wf ui\` viewer URL to me). Do not implement anything yourself; the orchestrator will present the plan for my approval.`,
+				`Run the orchestrated workflow for the following task.\n\nTask:\n${task}\n\nCall workflow_start now (default detached mode spawns an orchestrator in its own tmux session orch-<runId>; report the attach command and \`choregos ui\` viewer URL to me). Do not implement anything yourself; the orchestrator will present the plan for my approval.`,
 			);
 		},
 	});
@@ -792,7 +792,7 @@ ${nextStep}`;
 	});
 
 	pi.registerCommand("workflow-ui", {
-		description: "Manage the workflow web viewer: /workflow-ui [open|status|stop]",
+		description: "Manage Theatron, the choregos web viewer: /workflow-ui [open|status|stop]",
 		handler: async (args, ctx) => {
 			const sub = args.trim().toLowerCase();
 			const { config } = await loadConfig(ctx.cwd, isTrusted(ctx));
@@ -800,20 +800,20 @@ ${nextStep}`;
 			const status = await viewerStatus(config);
 			if (sub === "stop") {
 				if (!status.running) {
-					ctx.ui.notify("Workflow viewer is not running.", "info");
+					ctx.ui.notify("Theatron viewer is not running.", "info");
 					return;
 				}
 				try {
 					process.kill(status.pid, "SIGTERM");
-					ctx.ui.notify(`Stopped workflow viewer (pid ${status.pid}).`, "info");
+					ctx.ui.notify(`Stopped Theatron (pid ${status.pid}).`, "info");
 				} catch (error) {
-					ctx.ui.notify(`Failed to stop viewer: ${error instanceof Error ? error.message : String(error)}`, "error");
+					ctx.ui.notify(`Failed to stop Theatron: ${error instanceof Error ? error.message : String(error)}`, "error");
 				}
 				return;
 			}
 			if (sub === "status") {
 				ctx.ui.notify(
-					status.running ? `Workflow viewer running at ${status.url} (pid ${status.pid}).` : "Workflow viewer is not running. Use /workflow-ui open to start it.",
+					status.running ? `Theatron running at ${status.url} (pid ${status.pid}).` : "Theatron is not running. Use /workflow-ui open to start it.",
 					"info",
 				);
 				return;
@@ -822,7 +822,7 @@ ${nextStep}`;
 			if (status.running) {
 				const url = status.remoteMode && status.token ? `${status.url}/?token=${encodeURIComponent(status.token)}` : status.url;
 				openBrowserUrl(url);
-				ctx.ui.notify(`Workflow viewer already running at ${status.url}. Opened in browser.`, "info");
+				ctx.ui.notify(`Theatron already running at ${status.url}. Opened in browser.`, "info");
 				return;
 			}
 			const { spawn } = await import("node:child_process");
@@ -836,7 +836,7 @@ ${nextStep}`;
 				env: { ...process.env, WF_UI_CHILD: "1" },
 			});
 			child.unref();
-			ctx.ui.notify(`Starting workflow viewer in background… (url/config via \`wf ui --status\`; stop with /workflow-ui stop)`, "info");
+			ctx.ui.notify(`Starting Theatron in background… (url/config via \`choregos ui --status\`; stop with /workflow-ui stop)`, "info");
 		},
 	});
 }

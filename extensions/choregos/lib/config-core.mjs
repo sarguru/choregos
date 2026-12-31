@@ -1,7 +1,7 @@
 /**
  * Shared, pure-ESM configuration core for the choregos extension.
  *
- * Zero dependencies; runs under both standalone `node` (web viewer, bin/wf CLI)
+ * Zero dependencies; runs under both standalone `node` (web viewer, bin/choregos CLI)
  * and Pi's bundled jiti (the TypeScript extension modules import this file).
  */
 import { existsSync } from "node:fs";
@@ -81,7 +81,7 @@ export function defaultConfig() {
 		},
 		tmux: {
 			enabled: true,
-			sessionPrefix: "wf",
+			sessionPrefix: "cg",
 			orchestratorPrefix: "orch",
 			remainOnExit: false,
 		},

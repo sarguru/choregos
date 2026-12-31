@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Unified wf launcher for the choregos.
+# Unified choregos launcher.
 #
 # Delegates to web/cli.mjs (shared Node modules) so shell-launched workflows are
 # linked to state.json from millisecond zero, exactly like workflow_start.
 #
 # Usage:
-#   wf [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>                 start a workflow (detached orchestrator by default)
-#   wf resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]       resume a dead orchestrator
-#   wf ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]
-#   wf ls [--json]                                                machine-wide status table (stuck-first)
+#   choregos [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>                 start a workflow (detached orchestrator by default)
+#   choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]       resume a dead orchestrator
+#   choregos ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]
+#   choregos ls [--json]                                                machine-wide status table (stuck-first)
 set -euo pipefail
 
 SOURCE="$0"
@@ -21,7 +21,7 @@ SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 EXT_DIR="$(cd -P "$SCRIPT_DIR/.." && pwd)"
 
 if ! command -v node >/dev/null 2>&1; then
-	echo "wf: node is required (brew install node)" >&2
+	echo "choregos: node is required (brew install node)" >&2
 	exit 1
 fi
 
