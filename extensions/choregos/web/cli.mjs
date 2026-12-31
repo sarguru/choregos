@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Unified wf CLI for the orchestrated-workflow.
+ * Unified wf CLI for the choregos.
  *
  *   wf [-m MODEL] [-C DIR] [-n NAME] [-a] <task...>
  *       Start a workflow. Default: detached orchestrator in tmux (orch-<runId>),

@@ -1,5 +1,5 @@
 /**
- * Lightweight HTTP + SSE server for the orchestrated-workflow web viewer.
+ * Lightweight HTTP + SSE server for the choregos web viewer.
  *
  * Zero dependencies (node:http). Default bind 127.0.0.1:7745; configurable for
  * Tailscale/non-localhost exposure with mandatory token auth. Singleton lockfile

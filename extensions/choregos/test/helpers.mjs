@@ -1,5 +1,5 @@
 /**
- * Shared test helpers for the orchestrated-workflow test suite.
+ * Shared test helpers for the choregos test suite.
  *
  * - Thin jiti loader so tests can import the TypeScript extension modules
  *   (lib/*.ts) exactly the way Pi loads them.

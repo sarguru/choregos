@@ -1,5 +1,5 @@
 /**
- * Machine-wide workflow discovery for the orchestrated-workflow web viewer.
+ * Machine-wide workflow discovery for the choregos web viewer.
  *
  * Scans every <runsRoot>/<projectKey>/<runId>/state.json plus step artifacts,
  * cross-references a batched tmux inventory, and classifies each run with a

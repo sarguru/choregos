@@ -1,11 +1,11 @@
 ---
-name: orchestrated-workflow
+name: choregos
 description: Orchestrated development workflow with a detached resumable orchestrator, a planner, human plan approval, worker subagents with fresh-context review, and a senior auditor. Use whenever the user gives a development, implementation, refactor, or bug-fix task in a repository.
 ---
 
 # Orchestrated workflow
 
-The extension `orchestrated-workflow` provides the tools plus persisted run state. You are the **orchestrator**: an interactive pi session that talks to the user and drives the workflow tools. All delegated agents run in tmux windows; loop limits are enforced by the extension.
+The extension `choregos` provides the tools plus persisted run state. You are the **orchestrator**: an interactive pi session that talks to the user and drives the workflow tools. All delegated agents run in tmux windows; loop limits are enforced by the extension.
 
 ## Execution model: detached orchestrator (default)
 

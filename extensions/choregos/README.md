@@ -1,4 +1,4 @@
-# orchestrated-workflow
+# choregos
 
 A pi extension + skill that implements a human-in-the-loop, multi-agent development workflow with bounded loops — driven by a **detached, resumable orchestrator** and manageable from a lightweight local **web viewer**.
 
@@ -93,7 +93,7 @@ Worker-only (registered when `PI_WORKFLOW_ROLE=worker`): `request_review`.
 - `lib/streamfmt.mjs` — human-readable live progress formatter shown in the tmux windows.
 - `web/cli.mjs`, `web/discovery.mjs`, `web/server.mjs`, `web/ui.html` — unified `wf` launcher, machine-wide discovery, HTTP+SSE viewer server, triage dashboard.
 - `bin/wf` — shell entry point (symlinked at `~/.pi/agent/bin/wf`).
-- Skill: `~/.pi/agent/skills/orchestrated-workflow/SKILL.md`.
+- Skill: `~/.pi/agent/skills/choregos/SKILL.md`.
 
 ## Config example
 
@@ -128,7 +128,7 @@ Notes:
 Zero-dependency suite under `test/` (node:test + node:assert, jiti loader for `.ts` modules):
 
 ```bash
-cd ~/.pi/agent/extensions/orchestrated-workflow && node --test
+cd ~/.pi/agent/extensions/choregos && node --test
 ```
 
 Covers strict verdict parsing, run-ID traversal safety, config hardening, spec-hash integrity, runner fail-fast/streaming, step recovery, abort scope/race safety, detached orchestrator launch/survival/resume against an isolated tmux server, discovery classification, and viewer security (localhost CSRF/Host/traversal guards + non-localhost token auth).

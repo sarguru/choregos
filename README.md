@@ -1,4 +1,4 @@
-# orchestrated-workflow
+# choregos
 
 A [pi](https://pi.dev) extension + skill that implements a human-in-the-loop, multi-agent development workflow with bounded loops — driven by a **detached, resumable orchestrator** and manageable from a lightweight local **web viewer**.
 
@@ -17,7 +17,7 @@ Requirements: `pi`, `tmux`, and (for the default planner/auditor roles) the Goog
 ### As a pi package (recommended)
 
 ```bash
-pi install git:github.com/sarguru/orchestrated-workflow
+pi install git:github.com/sarguru/choregos
 ```
 
 The package manifest registers the extension and skill automatically. Then:
@@ -27,23 +27,23 @@ The package manifest registers the extension and skill automatically. Then:
 cp <installed-package>/examples/workflow.json ~/.pi/agent/workflow.json
 
 # Optional: put the `wf` CLI on your PATH (symlink to the installed package's bin/wf)
-ln -sf <installed-package>/extensions/orchestrated-workflow/bin/wf ~/.local/bin/wf
+ln -sf <installed-package>/extensions/choregos/bin/wf ~/.local/bin/wf
 ```
 
-`pi list` shows the installed package path. You can also install from a local clone with `pi install ./orchestrated-workflow`.
+`pi list` shows the installed package path. You can also install from a local clone with `pi install ./choregos`.
 
 ### Manual install (from a clone of this repo)
 
 ```bash
-git clone https://github.com/sarguru/orchestrated-workflow.git
+git clone https://github.com/sarguru/choregos.git
 mkdir -p ~/.pi/agent/extensions ~/.pi/agent/skills
-cp -R orchestrated-workflow/extensions/orchestrated-workflow ~/.pi/agent/extensions/
-cp -R orchestrated-workflow/skills/orchestrated-workflow ~/.pi/agent/skills/
-cp orchestrated-workflow/examples/workflow.json ~/.pi/agent/workflow.json
-ln -sf ~/.pi/agent/extensions/orchestrated-workflow/bin/wf ~/.local/bin/wf
+cp -R choregos/extensions/choregos ~/.pi/agent/extensions/
+cp -R choregos/skills/choregos ~/.pi/agent/skills/
+cp choregos/examples/workflow.json ~/.pi/agent/workflow.json
+ln -sf ~/.pi/agent/extensions/choregos/bin/wf ~/.local/bin/wf
 ```
 
-Start (or `/reload`) pi and verify the `workflow_*` tools, `/workflow` commands, and the `orchestrated-workflow` skill are available.
+Start (or `/reload`) pi and verify the `workflow_*` tools, `/workflow` commands, and the `choregos` skill are available.
 
 Config lives at `~/.pi/agent/workflow.json` (optional project overrides in `<repo>/.pi/workflow.json` are loaded only when the project is explicitly trusted and can never override `agyBin`/`piBin`/`tmuxBin`). Run artifacts are stored under `~/.pi/agent/workflow-runs/<project>-<hash>/<runId>/` (`workflow.runsDir`).
 
@@ -130,7 +130,7 @@ Worker-only (registered when `PI_WORKFLOW_ROLE=worker`): `request_review`.
 ## Repository layout
 
 ```text
-extensions/orchestrated-workflow/
+extensions/choregos/
   index.ts                 extension entry (orchestrator tools, commands incl. /workflow-ui, worker request_review)
   orchestrator-prompt.md   system prompt appended to the detached orchestrator pi session
   lib/
@@ -146,7 +146,7 @@ extensions/orchestrated-workflow/
     cli.mjs, discovery.mjs, server.mjs, ui.html   wf launcher, machine-wide discovery, HTTP+SSE viewer, dashboard
   bin/wf                   shell entry point (`wf` CLI)
   test/                    zero-dependency tests (node:test)
-skills/orchestrated-workflow/SKILL.md   pi skill/instructions for the workflow
+skills/choregos/SKILL.md   pi skill/instructions for the workflow
 examples/workflow.json                  sanitized example config
 ```
 
@@ -160,10 +160,10 @@ Notes:
 
 ## Tests
 
-Zero-dependency suite under `extensions/orchestrated-workflow/test/` (node:test + node:assert; uses the `jiti` bundled with your pi installation to load `.ts` modules, and isolated tmux sockets):
+Zero-dependency suite under `extensions/choregos/test/` (node:test + node:assert; uses the `jiti` bundled with your pi installation to load `.ts` modules, and isolated tmux sockets):
 
 ```bash
-cd extensions/orchestrated-workflow && node --test
+cd extensions/choregos && node --test
 ```
 
 Covers strict verdict parsing, run-ID traversal safety, config hardening, spec-hash integrity, runner fail-fast/streaming, step recovery, abort scope/race safety, detached orchestrator launch/survival/resume against an isolated tmux server, discovery classification, and viewer security (localhost CSRF/Host/traversal guards + non-localhost token auth).

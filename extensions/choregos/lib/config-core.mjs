@@ -1,5 +1,5 @@
 /**
- * Shared, pure-ESM configuration core for the orchestrated-workflow extension.
+ * Shared, pure-ESM configuration core for the choregos extension.
  *
  * Zero dependencies; runs under both standalone `node` (web viewer, bin/wf CLI)
  * and Pi's bundled jiti (the TypeScript extension modules import this file).

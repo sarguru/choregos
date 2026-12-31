@@ -1,5 +1,5 @@
 /**
- * Shared, pure-ESM tmux controller for the orchestrated-workflow extension.
+ * Shared, pure-ESM tmux controller for the choregos extension.
  *
  * Single tmux abstraction used by both the Pi extension (via jiti) and the
  * standalone web viewer / CLI. Zero dependencies.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified wf launcher for the orchestrated-workflow.
+# Unified wf launcher for the choregos.
 #
 # Delegates to web/cli.mjs (shared Node modules) so shell-launched workflows are
 # linked to state.json from millisecond zero, exactly like workflow_start.

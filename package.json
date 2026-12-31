@@ -1,5 +1,5 @@
 {
-  "name": "pi-orchestrated-workflow",
+  "name": "pi-choregos",
   "version": "0.1.0",
   "description": "Orchestrated plan -> human approval -> worker (+ fresh-context reviewer) -> senior auditor workflow for pi, with detached resumable tmux orchestrators and a lightweight web viewer with one-click tmux jump.",
   "type": "module",
@@ -15,18 +15,18 @@
     "multi-agent"
   ],
   "files": [
-    "extensions/orchestrated-workflow",
-    "skills/orchestrated-workflow",
+    "extensions/choregos",
+    "skills/choregos",
     "examples/workflow.json",
     "README.md",
     "LICENSE"
   ],
   "pi": {
     "extensions": [
-      "./extensions/orchestrated-workflow/index.ts"
+      "./extensions/choregos/index.ts"
     ],
     "skills": [
-      "./skills/orchestrated-workflow"
+      "./skills/choregos"
     ]
   },
   "peerDependencies": {

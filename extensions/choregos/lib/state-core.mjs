@@ -1,5 +1,5 @@
 /**
- * Shared, pure-ESM run-state helpers for the orchestrated-workflow extension.
+ * Shared, pure-ESM run-state helpers for the choregos extension.
  *
  * Used by both the TypeScript extension modules (via jiti) and the standalone
  * Node web viewer / CLI (`web/*.mjs`, `bin/wf`). Zero dependencies.

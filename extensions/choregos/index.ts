@@ -254,7 +254,7 @@ function registerOrchestratorRole(pi: ExtensionAPI): void {
 		// Launcher/inline session: restore the bound run from this session's branch.
 		try {
 			for (const entry of ctx.sessionManager.getEntries()) {
-				if ((entry as { type?: string }).type === "custom" && (entry as { customType?: string }).customType === "orchestrated-workflow:run") {
+				if ((entry as { type?: string }).type === "custom" && (entry as { customType?: string }).customType === "choregos:run") {
 					const data = (entry as { data?: { runId?: string } }).data;
 					if (data?.runId) sessionRunId = data.runId;
 				}
@@ -316,7 +316,7 @@ function registerOrchestratorRole(pi: ExtensionAPI): void {
 				// inline) so concurrent sessions never clobber it and status/abort work.
 				sessionRunId = result.state.runId;
 				try {
-					pi.appendEntry("orchestrated-workflow:run", { runId: result.state.runId });
+					pi.appendEntry("choregos:run", { runId: result.state.runId });
 				} catch {
 					/* best-effort session binding */
 				}

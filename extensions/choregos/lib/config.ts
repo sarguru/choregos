@@ -1,5 +1,5 @@
 /**
- * Config types + loader for the orchestrated-workflow extension.
+ * Config types + loader for the choregos extension.
  *
  * The actual defaults/merging/validation live in the shared pure-ESM module
  * `lib/config-core.mjs` so the standalone web viewer / CLI (plain node) and

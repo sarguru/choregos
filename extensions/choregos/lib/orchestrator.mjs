@@ -1,5 +1,5 @@
 /**
- * Detached, resumable orchestrator engine for the orchestrated-workflow.
+ * Detached, resumable orchestrator engine for the choregos.
  *
  * Pure ESM (zero dependencies) so both the Pi extension (via jiti) and the
  * standalone web viewer / CLI execute identical code:
@@ -137,7 +137,7 @@ function locatePane(config, paneId) {
 function buildOrchestratorScript({ runDir, runId, orchSession, promptFile, piBin, model, sessionId, sessionDir, extraArgs }) {
 	const orchDir = orchestratorDir(runDir);
 	return `#!/bin/bash
-# Detached orchestrated-workflow orchestrator (run ${runId}).
+# Detached choregos orchestrator (run ${runId}).
 # Unset any leaked subagent/launcher vars so this session starts clean.
 unset PI_WORKFLOW_WORKER_CYCLE PI_WORKFLOW_CONFIG_JSON PI_WORKFLOW_TMUX_SESSION
 export PATH=${shQuote(dedupedPath())}
