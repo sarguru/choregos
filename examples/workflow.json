@@ -1,0 +1,85 @@
+{
+  "roles": {
+    "planner": {
+      "kind": "agy",
+      "model": "gemini-4-neon-xhigh",
+      "effort": "xhigh",
+      "timeoutMinutes": 25,
+      "settings": {
+        "permissions": {
+          "allow": [
+            "read_file(*)"
+          ]
+        }
+      }
+    },
+    "auditor": {
+      "kind": "agy",
+      "model": "gemini-4-neon-xhigh",
+      "effort": "xhigh",
+      "timeoutMinutes": 25,
+      "settings": {
+        "permissions": {
+          "allow": [
+            "read_file(*)"
+          ]
+        }
+      }
+    },
+    "worker": {
+      "kind": "pi",
+      "model": "omlx/Qwen4-35B-A3B-oQ4e-mtp",
+      "thinking": "medium",
+      "timeoutMinutes": 45,
+      "tools": [
+        "read",
+        "write",
+        "edit",
+        "bash",
+        "grep",
+        "find",
+        "ls",
+        "request_review"
+      ]
+    },
+    "reviewer": {
+      "kind": "pi",
+      "model": "omlx/Qwen4-35B-A3B-oQ4e-mtp",
+      "thinking": "medium",
+      "timeoutMinutes": 20,
+      "tools": [
+        "read",
+        "grep",
+        "find",
+        "ls",
+        "bash"
+      ]
+    },
+    "orchestrator": {
+      "kind": "pi",
+      "model": "deepseek-direct/deepseek-flash"
+    }
+  },
+  "limits": {
+    "maxPlanRevisions": 8,
+    "maxWorkerReviewCycles": 3,
+    "maxAuditCycles": 3,
+    "maxWorkerRestarts": 2
+  },
+  "tmux": {
+    "enabled": true,
+    "sessionPrefix": "wf",
+    "orchestratorPrefix": "orch",
+    "remainOnExit": false
+  },
+  "workflow": {
+    "runsDir": "~/.pi/agent/workflow-runs",
+    "defaultMode": "detached"
+  },
+  "viewer": {
+    "host": "127.0.0.1",
+    "port": 7745,
+    "stallThresholdSeconds": 180,
+    "terminal": "auto"
+  }
+}

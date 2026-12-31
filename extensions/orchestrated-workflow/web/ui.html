@@ -1,0 +1,676 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Workflow Viewer — orchestrated-workflow</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2129; --border: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --stuck: #f85149; --needs: #d29922; --running: #3fb950; --done: #8b949e;
+    --aborted: #6e7681;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 -apple-system, "SF Mono", Menlo, monospace; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); position: sticky; top: 0; background: var(--panel); z-index: 5; flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; white-space: nowrap; }
+  .filters { display: flex; gap: 6px; flex-wrap: wrap; }
+  .filters button { background: var(--panel2); color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; cursor: pointer; font: inherit; font-size: 12px; }
+  .filters button.active { color: var(--text); border-color: var(--accent); }
+  .filters button .count { opacity: 0.75; margin-left: 4px; }
+  #search { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 12px; width: 220px; }
+  #sseStatus { font-size: 11px; color: var(--muted); white-space: nowrap; }
+  #sseStatus.live { color: var(--running); }
+  main { padding: 14px 16px 80px; max-width: 1200px; margin: 0 auto; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
+  .card.selected { border-color: var(--accent); }
+  .card .row1 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .badge.stuck { background: rgba(248,81,73,0.15); color: var(--stuck); }
+  .badge.needs_input { background: rgba(210,153,34,0.15); color: var(--needs); }
+  .badge.running { background: rgba(63,185,80,0.15); color: var(--running); }
+  .badge.done { background: rgba(139,148,158,0.15); color: var(--done); }
+  .badge.aborted { background: rgba(110,118,129,0.2); color: var(--aborted); }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); }
+  .pill.live { color: var(--running); border-color: rgba(63,185,80,0.4); }
+  .pill.dead { color: var(--stuck); border-color: rgba(248,81,73,0.4); }
+  .phase { color: var(--accent); font-size: 12px; }
+  .runid { color: var(--muted); font-size: 12px; }
+  .task { margin: 6px 0 2px; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .reason { color: var(--stuck); font-size: 12px; margin-top: 4px; }
+  .reason.needs { color: var(--needs); }
+  .preview { background: var(--panel2); border-radius: 6px; padding: 6px 10px; margin-top: 8px; font-size: 12px; color: var(--muted); white-space: pre-wrap; max-height: 70px; overflow: hidden; }
+  .actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+  .actions button { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; font-size: 12px; }
+  .actions button:hover { border-color: var(--accent); }
+  .actions button.danger { color: var(--stuck); }
+  #drawer { position: fixed; top: 0; right: -620px; width: 620px; max-width: 95vw; height: 100vh; background: var(--panel); border-left: 1px solid var(--border); z-index: 10; transition: right 0.15s ease; display: flex; flex-direction: column; }
+  #drawer.open { right: 0; }
+  #drawer .dhead { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+  #drawer .dhead h2 { font-size: 13px; margin: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #drawer .tabs { display: flex; gap: 4px; padding: 8px 14px 0; flex-wrap: wrap; }
+  #drawer .tabs button { background: none; border: none; border-bottom: 2px solid transparent; color: var(--muted); cursor: pointer; font: inherit; font-size: 12px; padding: 6px 8px; }
+  #drawer .tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+  #drawer .dbody { flex: 1; overflow: auto; padding: 12px 14px; }
+  #paneView { background: #000; color: #ddd; border-radius: 6px; padding: 8px; font-size: 12px; white-space: pre-wrap; word-break: break-word; min-height: 200px; max-height: 45vh; overflow: auto; }
+  .paneSwitcher { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .paneSwitcher button { background: var(--panel2); border: 1px solid var(--border); color: var(--muted); border-radius: 6px; padding: 3px 8px; cursor: pointer; font: inherit; font-size: 11px; }
+  .paneSwitcher button.active { color: var(--text); border-color: var(--accent); }
+  .sendbar { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .sendbar input { flex: 1; min-width: 160px; background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12px; }
+  .sendbar button, .ctlbar button { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 5px 10px; cursor: pointer; font: inherit; font-size: 12px; }
+  .ctlbar { border-top: 1px solid var(--border); padding: 10px 14px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .ctlbar label { font-size: 11px; color: var(--muted); display: flex; gap: 4px; align-items: center; }
+  .artifact { white-space: pre-wrap; font-size: 12px; background: var(--panel2); border-radius: 6px; padding: 10px; max-height: 55vh; overflow: auto; }
+  #toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 16px; font-size: 12px; z-index: 20; display: none; max-width: 80vw; }
+  .empty { color: var(--muted); padding: 30px; text-align: center; }
+  kbd { background: var(--panel2); border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⧉ Workflow Viewer</h1>
+  <div class="filters" id="filters"></div>
+  <input id="search" placeholder="Search… ( / )" autocomplete="off" />
+  <span id="sseStatus">connecting…</span>
+  <button id="cleanupBtn" class="filters" style="background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px;">Clean lingering tmux</button>
+</header>
+<main id="cards"></main>
+
+<div id="drawer">
+  <div class="dhead">
+    <h2 id="dTitle">—</h2>
+    <button id="dClose" title="Close (Esc)">✕</button>
+  </div>
+  <div class="tabs" id="dTabs"></div>
+  <div class="dbody" id="dBody"></div>
+  <div class="ctlbar" id="dCtl"></div>
+</div>
+<div id="toast"></div>
+
+<script type="module">
+const TOKEN = "__WF_TOKEN__";
+const state = { snapshot: null, filter: "attention", search: "", selected: null, drawerTab: "terminal", paneTarget: null, paneTimer: null };
+
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, attrs = {}, ...children) => {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const child of children) {
+    if (child == null) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+};
+
+function toast(msg, ms = 4000) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(t._h);
+  t._h = setTimeout(() => (t.style.display = "none"), ms);
+}
+
+async function api(path, opts = {}) {
+  const headers = { "X-WF-Token": TOKEN, ...(opts.headers ?? {}) };
+  if (opts.body) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, { ...opts, headers });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+/* ---------- ANSI → HTML (minimal SGR support, balanced span state) ---------- */
+const ANSI_COLORS = { 30:"#6e7681",31:"#f85149",32:"#3fb950",33:"#d29922",34:"#58a6ff",35:"#bc8cff",36:"#39c5cf",37:"#e6edf3",90:"#6e7681",91:"#ff7b72",92:"#56d364",93:"#e3b341",94:"#79c0ff",95:"#d2a8ff",96:"#56d4e0",97:"#ffffff" };
+function ansiToHtml(text) {
+  const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  let html = "";
+  let openSpan = false;
+  // SGR (colors) first, then any other CSI sequence (swallowed), OSC, and
+  // two-character Fe escapes. The previous `[@-Z-_]` class was a buggy range
+  // that swallowed ordinary characters after ESC.
+  const re = /\x1b\[([0-9;]*)m|\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\x5c-\x5f]/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    html += esc(text.slice(last, m.index));
+    last = re.lastIndex;
+    if (m[1] !== undefined) {
+      // Close any open span first, then apply the LAST color code in the
+      // sequence (last-wins) as a single balanced span — never nest spans.
+      if (openSpan) { html += "</span>"; openSpan = false; }
+      let color = null;
+      for (const code of m[1].split(";")) {
+        const n = parseInt(code || "0", 10);
+        if (n === 0) color = null; // reset
+        else if (ANSI_COLORS[n]) color = ANSI_COLORS[n];
+      }
+      if (color) { html += `<span style="color:${color}">`; openSpan = true; }
+    }
+  }
+  html += esc(text.slice(last));
+  if (openSpan) html += "</span>";
+  return html.replace(/\n/g, "<br>");
+}
+
+/* ---------- Rendering ---------- */
+const FILTERS = [
+  { key: "attention", label: "Attention" },
+  { key: "stuck", label: "Stuck" },
+  { key: "needs_input", label: "Needs Input" },
+  { key: "running", label: "Running" },
+  { key: "all", label: "All" },
+  { key: "done", label: "Done / Aborted" },
+  { key: "unlinked", label: "Unlinked tmux" },
+];
+
+function matchesFilter(run, filter) {
+  if (filter === "all") return true;
+  if (filter === "attention") return run.health === "stuck" || run.health === "needs_input";
+  if (filter === "done") return run.health === "done" || run.health === "aborted";
+  return run.health === filter;
+}
+
+function renderFilters() {
+  const runs = state.snapshot?.runs ?? [];
+  const counts = {
+    attention: runs.filter((r) => r.health === "stuck" || r.health === "needs_input").length,
+    stuck: runs.filter((r) => r.health === "stuck").length,
+    needs_input: runs.filter((r) => r.health === "needs_input").length,
+    running: runs.filter((r) => r.health === "running").length,
+    all: runs.length,
+    done: runs.filter((r) => r.health === "done" || r.health === "aborted").length,
+    unlinked: state.snapshot?.unlinkedSessions?.length ?? 0,
+  };
+  const bar = $("#filters");
+  bar.innerHTML = "";
+  for (const f of FILTERS) {
+    bar.append(el("button", { class: state.filter === f.key ? "active" : "", onclick: () => { state.filter = f.key; render(); } },
+      f.label, el("span", { class: "count" }, String(counts[f.key] ?? 0))));
+  }
+}
+
+function renderCards() {
+  const main = $("#cards");
+  main.innerHTML = "";
+  if (state.filter === "unlinked") {
+    const sessions = state.snapshot?.unlinkedSessions ?? [];
+    if (!sessions.length) { main.append(el("div", { class: "empty" }, "No unlinked workflow tmux sessions.")); return; }
+    for (const s of sessions) {
+      main.append(el("div", { class: "card" },
+        el("div", { class: "row1" }, el("span", { class: "badge running" }, "tmux"), el("b", {}, s.name),
+          el("span", { class: "pill" }, s.live ? "live" : "dead"),
+          s.wfRole ? el("span", { class: "pill" }, `role=${s.wfRole}`) : null,
+          s.wfRunId ? el("span", { class: "runid" }, `run ${s.wfRunId}`) : null),
+        el("div", { class: "actions" },
+          el("button", { onclick: () => tmuxOpen(s.name) }, "Open"),
+          el("button", { onclick: () => copyText(`tmux attach -t ${s.name}`) }, "Copy tmux attach"),
+          el("button", { class: "danger", onclick: () => tmuxKillSession(s.name) }, "Kill session"))));
+    }
+    return;
+  }
+  const q = state.search.toLowerCase();
+  const runs = (state.snapshot?.runs ?? []).filter((r) => {
+    if (!matchesFilter(r, state.filter)) return false;
+    if (!q) return true;
+    return [r.runId, r.task, r.projectKey, r.cwd, r.phase].join(" ").toLowerCase().includes(q);
+  });
+  if (!runs.length) { main.append(el("div", { class: "empty" }, "No workflow runs match.")); return; }
+  for (const run of runs) main.append(renderCard(run));
+}
+
+function renderCard(run) {
+  const orch = run.orchestrator;
+  const card = el("div", { class: `card${state.selected?.runId === run.runId ? " selected" : ""}`, "data-run": run.runId });
+  const row1 = el("div", { class: "row1" },
+    el("span", { class: `badge ${run.health}` }, run.health.replace("_", " ")),
+    el("span", { class: "phase" }, run.phase),
+    orch ? el("span", { class: `pill ${orch.launchMode === "inline" ? "" : run.orchestratorAlive ? "live" : "dead"}` },
+      orch.launchMode === "inline" ? "Inline session" : run.orchestratorAlive ? "Orchestrator live" : "Orchestrator dead") : null,
+    run.lingeringTmux ? el("span", { class: "pill" }, "lingering tmux") : null,
+    el("span", { class: "runid" }, `${run.projectKey} / ${run.runId}`));
+  const task = el("div", { class: "task" }, run.task || "(no task)");
+  const meta = el("div", { class: "meta" },
+    `${run.cwd ?? "?"} · plans ${run.counters.planRevision} · worker ${run.counters.workerCycles} · audits ${run.counters.auditCycles}${run.counters.lastVerdict ? ` · last verdict ${run.counters.lastVerdict}` : ""} · idle ${run.idleSeconds}s`);
+  const reason = run.reasons?.length
+    ? el("div", { class: `reason${run.health === "needs_input" ? " needs" : ""}` }, run.reasons.join(" · "))
+    : null;
+  const preview = run.lastLines?.length ? el("div", { class: "preview" }, run.lastLines.join("\n")) : null;
+  const actions = el("div", { class: "actions" },
+    run.primaryTmuxTarget ? el("button", { onclick: () => tmuxOpen(run.primaryTmuxTarget.split(":")[0], run.primaryTmuxTarget.includes(":") ? run.primaryTmuxTarget.split(":")[1] : undefined) },
+      // Match against the run's ACTUAL subagent session name (tmux.sessionPrefix
+      // may be customized, so a hardcoded "wf-" prefix check mislabels targets).
+      ACTIVE_PHASES.has(run.phase) && isAgentWindowTarget(run) ? "Open Agent Window" : "Open Orchestrator") : null,
+    run.secondaryTmuxTarget ? el("button", { onclick: () => tmuxOpen(run.secondaryTmuxTarget) }, "Orchestrator") : null,
+    run.canResumeOrchestrator ? el("button", { onclick: () => resumeOrchestrator(run, "resume") }, "Resume Orchestrator") : null,
+    run.primaryTmuxTarget ? el("button", { onclick: () => copyText(attachCommandFor(run.primaryTmuxTarget)) }, "Copy tmux attach") : null,
+    el("button", { onclick: () => openDrawer(run) }, "Inspect"));
+  card.append(row1, task, meta);
+  if (reason) card.append(reason);
+  if (preview) card.append(preview);
+  card.append(actions);
+  return card;
+}
+
+const ACTIVE_PHASES = new Set(["planning", "implementing", "auditing"]);
+
+/** True when the primary target is a subagent window of THIS run's tmux session. */
+function isAgentWindowTarget(run) {
+  const t = run.primaryTmuxTarget;
+  if (!t || !t.includes(":")) return false;
+  return t.split(":")[0] === run.tmuxSession;
+}
+
+/**
+ * Attach command for a tmux target. `tmux attach -t <session>:<window>` is NOT
+ * valid for showing a specific window; select the window first, then attach to
+ * the session ("=" forces exact-session matching).
+ */
+function attachCommandFor(target) {
+  if (target.includes(":")) {
+    const [s, w] = target.split(":");
+    return `tmux select-window -t ${s}:${w} && tmux attach -t =${s}`;
+  }
+  return `tmux attach -t ${target}`;
+}
+
+function render() {
+  renderFilters();
+  renderCards();
+}
+
+/* ---------- tmux actions ---------- */
+async function tmuxOpen(session, window) {
+  try {
+    const result = await api("/api/tmux/open", { method: "POST", body: JSON.stringify({ session, window, mode: "terminal" }) });
+    toast(result.note ?? `Opened ${result.app ?? "terminal"} → ${session}${window ? `:${window}` : ""}`);
+  } catch (error) { toast(`Open failed: ${error.message}`); }
+}
+
+async function tmuxSwitchClient(session, window) {
+  try {
+    // Forward the window so switching from a specific subagent window selects
+    // that window in the attached client (server runs select-window first).
+    await api("/api/tmux/open", { method: "POST", body: JSON.stringify({ session, window, mode: "switch-client" }) });
+    toast(`Switched tmux client → ${session}${window ? `:${window}` : ""}`);
+  } catch (error) { toast(`Switch failed: ${error.message}`); }
+}
+
+async function tmuxKillSession(session) {
+  if (!confirm(`Kill tmux session ${session}?`)) return;
+  try {
+    await api("/api/tmux/kill", { method: "POST", body: JSON.stringify({ targets: [{ session }] }) });
+    toast(`Killed ${session}`);
+    refresh();
+  } catch (error) { toast(`Kill failed: ${error.message}`); }
+}
+
+async function tmuxKillWindow(session, windowId) {
+  if (!confirm(`Kill window ${windowId} in ${session}?`)) return;
+  try {
+    await api("/api/tmux/kill", { method: "POST", body: JSON.stringify({ targets: [{ session, windowId }] }) });
+    toast(`Killed window ${windowId}`);
+    refresh();
+  } catch (error) { toast(`Kill failed: ${error.message}`); }
+}
+
+async function sendInput(target, text, key) {
+  try {
+    await api("/api/tmux/send", { method: "POST", body: JSON.stringify({ target, text, key }) });
+  } catch (error) { toast(`Send failed: ${error.message}`); }
+}
+
+function copyText(text) {
+  navigator.clipboard?.writeText(text).then(() => toast("Copied: " + text), () => toast(text));
+}
+
+/* ---------- Run actions ---------- */
+async function resumeOrchestrator(run, mode) {
+  try {
+    const result = await api(`/api/workflows/${encodeURIComponent(run.projectKey)}/${encodeURIComponent(run.runId)}/resume-orchestrator`,
+      { method: "POST", body: JSON.stringify({ mode }) });
+    toast(`Orchestrator resumed (${result.mode}, attach: ${result.attachCommand})`);
+    refresh();
+  } catch (error) { toast(`Resume failed: ${error.message}`); }
+}
+
+async function recoverStep(run, forceKillStep) {
+  try {
+    const result = await api(`/api/workflows/${encodeURIComponent(run.projectKey)}/${encodeURIComponent(run.runId)}/recover`,
+      { method: "POST", body: JSON.stringify({ forceKillStep }) });
+    toast(`Recovered ${result.recoveredFrom} → ${result.phase}`);
+    refresh();
+  } catch (error) { toast(`Recover failed: ${error.message}`); }
+}
+
+async function abortRun(run, killOrchestrator) {
+  if (!confirm(`Abort run ${run.runId}?${killOrchestrator ? " Orchestrator session will be killed too." : " Subagent tmux session killed; orchestrator kept."}`)) return;
+  try {
+    await api(`/api/workflows/${encodeURIComponent(run.projectKey)}/${encodeURIComponent(run.runId)}/abort`,
+      { method: "POST", body: JSON.stringify({ killTmux: true, killOrchestrator }) });
+    toast(`Aborted ${run.runId}`);
+    refresh();
+  } catch (error) { toast(`Abort failed: ${error.message}`); }
+}
+
+/* ---------- Drawer ---------- */
+const DRAWER_TABS = ["terminal", "plan", "diff", "audit", "logs", "timeline"];
+
+function openDrawer(run) {
+  state.selected = run;
+  state.drawerTab = "terminal";
+  const panes = paneTargetsFor(run);
+  state.paneTarget = run.primaryTmuxTarget && panes.some((p) => p.target === run.primaryTmuxTarget) ? run.primaryTmuxTarget : (panes[0]?.target ?? null);
+  $("#dTitle").textContent = `${run.runId} — ${run.phase}`;
+  $("#drawer").classList.add("open");
+  renderDrawer();
+  render();
+  startPaneRefresh();
+}
+
+function closeDrawer() {
+  $("#drawer").classList.remove("open");
+  state.selected = null;
+  stopPaneRefresh();
+  render();
+}
+
+function paneTargetsFor(run) {
+  const targets = [];
+  if (run.orchestrator?.tmuxSession) targets.push({ label: "Orchestrator", target: run.orchestrator.tmuxSession });
+  if (run.tmuxSession && run.tmuxSession !== run.orchestrator?.tmuxSession) {
+    // One pill per discovered subagent window; fall back to the active step
+    // window (or the session root) when discovery found no windows.
+    const windows = run.windows ?? [];
+    if (windows.length) {
+      for (const w of windows) {
+        targets.push({ label: `${w.windowName || w.windowId}${w.paneDead ? " (dead)" : ""}`, target: `${run.tmuxSession}:${w.windowId}` });
+      }
+    } else {
+      const win = run.activeStep?.tmuxWindow ?? null;
+      targets.push({ label: "Agent", target: win && win.includes(":") ? win : win ? `${run.tmuxSession}:${win}` : run.tmuxSession });
+    }
+  }
+  return targets;
+}
+
+function parsePaneTarget(target) {
+  if (!target) return null;
+  const [session, window] = target.split(":");
+  return { session, window: window || undefined };
+}
+
+function renderDrawer() {
+  const run = state.selected;
+  if (!run) return;
+  const tabs = $("#dTabs");
+  tabs.innerHTML = "";
+  for (const t of DRAWER_TABS) {
+    tabs.append(el("button", { class: state.drawerTab === t ? "active" : "", onclick: () => { state.drawerTab = t; renderDrawer(); } },
+      { terminal: "Live Terminal", plan: "Plan / Spec", diff: "Diff", audit: "Audit & Reviews", logs: "Logs", timeline: "Timeline" }[t]));
+  }
+  const body = $("#dBody");
+  body.innerHTML = "";
+  if (state.drawerTab === "terminal") renderTerminalTab(body, run);
+  else if (state.drawerTab === "plan") loadArtifacts(body, run, ["spec.md", "plan.md"]);
+  else if (state.drawerTab === "diff") loadArtifacts(body, run, diffPaths(run));
+  else if (state.drawerTab === "audit") loadArtifacts(body, run, auditCandidates(run));
+  else if (state.drawerTab === "logs") loadArtifacts(body, run, logPaths(run));
+  else if (state.drawerTab === "timeline") renderTimeline(body, run);
+  renderCtlBar(run);
+}
+
+function diffPaths(run) {
+  if (!run.counters?.workerCycles) return [];
+  return [`workers/cycle-${run.counters.workerCycles}/diff.patch`];
+}
+
+function auditCandidates(run) {
+  const paths = ["audit.md"];
+  const cycles = Math.max(1, run.counters?.workerCycles ?? 0);
+  // Iterate NEWEST worker cycle first: with the 7-path cap, an oldest-first loop
+  // filled the cap with early cycles and runs with >= 3 cycles missed their
+  // latest reviews.
+  for (let c = cycles; c >= 1 && paths.length < 7; c--) {
+    for (let r = 3; r >= 1 && paths.length < 7; r--) {
+      paths.push(`workers/cycle-${c}/reviews/review-${r}.json`);
+    }
+  }
+  return paths;
+}
+
+function logPaths(run) {
+  const dir = run.stepRelDir ?? null;
+  if (dir) return [`${dir}/progress.log`, `${dir}/stderr.log`];
+  return ["events.jsonl"];
+}
+
+async function loadArtifacts(body, run, candidates) {
+  body.append(el("div", { class: "meta" }, "Loading…"));
+  const parts = [];
+  for (const rel of candidates) {
+    try {
+      const result = await api(`/api/workflows/${encodeURIComponent(run.projectKey)}/${encodeURIComponent(run.runId)}/artifact?path=${encodeURIComponent(rel)}`);
+      parts.push({ rel, content: result.content });
+    } catch { /* try next */ }
+  }
+  body.innerHTML = "";
+  if (!parts.length) {
+    body.append(el("div", { class: "empty" }, candidates.length ? "No artifact available yet." : "Nothing to show yet."));
+    return;
+  }
+  for (const p of parts) body.append(el("div", { class: "meta" }, p.rel), el("div", { class: "artifact" }, p.content));
+}
+
+function renderTimeline(body, run) {
+  loadArtifacts(body, run, ["events.jsonl"]);
+}
+
+function renderTerminalTab(body, run) {
+  const switcher = el("div", { class: "paneSwitcher" });
+  body.append(switcher);
+  updatePaneSwitcher(run);
+  const view = el("div", { id: "paneView" }, state.paneTarget ? "(loading…)" : "No tmux pane target.");
+  body.append(view);
+  if (state.paneTarget) {
+    const selected = () => parsePaneTarget(state.paneTarget);
+    refreshPane();
+    body.append(el("div", { class: "sendbar" },
+      el("input", {
+        id: "paneInput",
+        placeholder: "Send input to pane… (Enter sends)",
+        onkeydown: (event) => {
+          if (event.key === "Enter") {
+            const v = event.target.value;
+            if (v) { sendInput(state.paneTarget, v); event.target.value = ""; }
+            event.stopPropagation();
+          } else if (event.key === "Escape") {
+            event.target.blur();
+          }
+        },
+      }),
+      el("button", { onclick: () => { const input = $("#paneInput"); const v = input?.value ?? ""; if (v) { sendInput(state.paneTarget, v); input.value = ""; } } }, "Send"),
+      el("button", { onclick: () => sendInput(state.paneTarget, undefined, "Enter") }, "Enter"),
+      el("button", { onclick: () => sendInput(state.paneTarget, undefined, "C-c") }, "Ctrl-C"),
+      el("button", { onclick: () => sendInput(state.paneTarget, undefined, "Escape") }, "Escape"),
+      el("button", { onclick: () => { const t = selected(); if (t) tmuxOpen(t.session, t.window); } }, "Open in Terminal"),
+      el("button", { onclick: () => { const t = selected(); if (t) tmuxSwitchClient(t.session, t.window); } }, "Switch Active tmux Client"),
+      el("button", { onclick: () => copyText(attachCommandFor(state.paneTarget)) }, "Copy Command"),
+      el("button", { class: "danger", onclick: () => {
+        const t = selected();
+        if (!t?.window) { toast("Selected target is a whole session — kill it from the card actions instead."); return; }
+        tmuxKillWindow(t.session, t.window);
+      } }, "Kill Window")));
+  }
+}
+
+async function refreshPane() {
+  if (!state.paneTarget) return;
+  try {
+    const result = await api(`/api/tmux/pane?target=${encodeURIComponent(state.paneTarget)}&lines=250`);
+    const view = $("#paneView");
+    if (view) view.innerHTML = ansiToHtml(result.text);
+  } catch { /* pane may be gone */ }
+}
+
+function startPaneRefresh() {
+  stopPaneRefresh();
+  state.paneTimer = setInterval(() => { if (state.drawerTab === "terminal") refreshPane(); }, 2000);
+}
+function stopPaneRefresh() {
+  if (state.paneTimer) clearInterval(state.paneTimer);
+  state.paneTimer = null;
+}
+
+function renderCtlBar(run) {
+  const ctl = $("#dCtl");
+  // Preserve the "also kill orchestrator" checkbox across re-renders (SSE ticks
+  // re-render the ctl bar; wiping it would silently uncheck a user selection).
+  const killChecked = $("#killOrchChk")?.checked === true;
+  ctl.innerHTML = "";
+  if (run.canResumeOrchestrator) {
+    ctl.append(el("button", { onclick: () => resumeOrchestrator(run, "resume") }, "Resume Orchestrator"));
+    ctl.append(el("button", { onclick: () => resumeOrchestrator(run, "fresh") }, "Resume (fresh)"));
+  }
+  if (run.canRecoverStep) {
+    ctl.append(el("button", { onclick: () => recoverStep(run, false) }, "Recover Active Step"));
+    ctl.append(el("button", { class: "danger", onclick: () => recoverStep(run, true) }, "Kill Hung Step & Recover"));
+  }
+  const label = el("label", {}, el("input", { type: "checkbox", id: "killOrchChk" }), "Also kill orchestrator tmux session");
+  ctl.append(el("button", { class: "danger", onclick: () => abortRun(run, $("#killOrchChk")?.checked === true) }, "Abort Workflow"));
+  ctl.append(label);
+  const chk = $("#killOrchChk");
+  if (chk) chk.checked = killChecked;
+}
+
+/**
+ * Refresh only the pane switcher pills (used on SSE snapshot ticks while the
+ * Live Terminal tab is open, so newly discovered subagent windows appear
+ * without destroying #paneView / #paneInput state).
+ */
+function updatePaneSwitcher(run) {
+  const switcher = document.querySelector("#dBody .paneSwitcher");
+  if (!switcher) return;
+  const panes = paneTargetsFor(run);
+  if (!panes.some((p) => p.target === state.paneTarget)) {
+    state.paneTarget = panes[0]?.target ?? null;
+  }
+  switcher.innerHTML = "";
+  for (const p of panes) {
+    switcher.append(el("button", { class: state.paneTarget === p.target ? "active" : "", onclick: () => { state.paneTarget = p.target; renderDrawer(); } }, p.label));
+  }
+}
+
+/* ---------- Data / SSE ---------- */
+function setSnapshot(snapshot) {
+  state.snapshot = snapshot;
+  render();
+  if (state.selected) {
+    const fresh = snapshot.runs.find((r) => r.runId === state.selected.runId);
+    if (fresh) {
+      state.selected = fresh;
+      // Never wipe #dBody on every SSE tick while the Live Terminal tab is
+      // open — that destroys #paneInput text/focus. Refresh title + ctl bar only.
+      if (state.drawerTab === "terminal") {
+        $("#dTitle").textContent = `${fresh.runId} — ${fresh.phase}`;
+        // Refresh pane switcher pills when new subagent windows appear, and the
+        // ctl bar (checkbox state is preserved inside renderCtlBar).
+        updatePaneSwitcher(fresh);
+        renderCtlBar(fresh);
+      } else {
+        renderDrawer();
+      }
+    }
+  }
+}
+
+async function refresh() {
+  try {
+    setSnapshot(await api("/api/workflows"));
+    $("#sseStatus").textContent = "refreshed " + new Date().toLocaleTimeString();
+  } catch (error) {
+    $("#sseStatus").textContent = "error: " + error.message;
+  }
+}
+
+function connectSSE() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("snapshot", (event) => {
+    try { setSnapshot(JSON.parse(event.data)); } catch { /* ignore */ }
+    $("#sseStatus").textContent = "live";
+    $("#sseStatus").classList.add("live");
+  });
+  es.onerror = () => {
+    $("#sseStatus").textContent = "reconnecting…";
+    $("#sseStatus").classList.remove("live");
+  };
+  es.onopen = () => { $("#sseStatus").textContent = "live"; $("#sseStatus").classList.add("live"); };
+}
+
+/* ---------- Bulk cleanup ---------- */
+$("#cleanupBtn").addEventListener("click", async () => {
+  const runs = state.snapshot?.runs ?? [];
+  const targets = [];
+  for (const run of runs) {
+    if (!run.lingeringTmux) continue;
+    if (run.orchestrator?.tmuxSession) targets.push({ session: run.orchestrator.tmuxSession });
+    if (run.tmuxSession) targets.push({ session: run.tmuxSession });
+  }
+  for (const s of state.snapshot?.unlinkedSessions ?? []) {
+    if (!s.live) targets.push({ session: s.name });
+  }
+  if (!targets.length) { toast("Nothing to clean up."); return; }
+  if (!confirm(`Kill ${targets.length} lingering/dead workflow tmux session(s)?`)) return;
+  try {
+    const result = await api("/api/tmux/kill", { method: "POST", body: JSON.stringify({ targets }) });
+    toast(`Cleaned ${result.results.filter((r) => r.ok).length}/${result.results.length} sessions`);
+    refresh();
+  } catch (error) { toast(`Cleanup failed: ${error.message}`); }
+});
+
+/* ---------- Keyboard shortcuts ---------- */
+document.addEventListener("keydown", (event) => {
+  if (event.target instanceof HTMLInputElement) {
+    if (event.key === "Escape") event.target.blur();
+    return;
+  }
+  const runs = (state.snapshot?.runs ?? []).filter((r) => matchesFilter(r, state.filter));
+  const idx = runs.findIndex((r) => r.runId === state.selected?.runId);
+  if (event.key === "j" || event.key === "k") {
+    const next = event.key === "j" ? Math.min(runs.length - 1, idx + 1) : Math.max(0, idx - 1);
+    if (runs[next]) { state.selected = runs[next]; render(); const card = document.querySelector(`[data-run="${CSS.escape(runs[next].runId)}"]`); card?.scrollIntoView({ block: "center" }); }
+    event.preventDefault();
+  } else if (event.key === "Enter" && state.selected) {
+    openDrawer(state.selected);
+  } else if (event.key === "o" && state.selected?.primaryTmuxTarget) {
+    const [s, w] = state.selected.primaryTmuxTarget.split(":");
+    tmuxOpen(s, w);
+  } else if (event.key === "s") {
+    const target = runs.find((r) => r.health === "stuck" || r.health === "needs_input");
+    if (target) { state.selected = target; openDrawer(target); }
+  } else if (event.key === "/") {
+    $("#search").focus();
+    event.preventDefault();
+  } else if (event.key === "r") {
+    refresh();
+  } else if (event.key === "Escape") {
+    closeDrawer();
+  }
+});
+
+$("#search").addEventListener("input", (event) => { state.search = event.target.value; render(); });
+$("#dClose").addEventListener("click", closeDrawer);
+
+connectSSE();
+refresh();
+</script>
+</body>
+</html>

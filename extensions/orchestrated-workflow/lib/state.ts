@@ -1,0 +1,186 @@
+import { existsSync } from "node:fs";
+import { readFile, readdir } from "node:fs/promises";
+import { basename, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import type { WorkflowConfig } from "./config.js";
+import {
+	assertInsideRoot as assertInsideRootImpl,
+	appendEvent as appendEventImpl,
+	createRun as createRunImpl,
+	findRunDirById as findRunDirByIdImpl,
+	isProcessAlive as isProcessAliveImpl,
+	isSafeRunId as isSafeRunIdImpl,
+	newRunId as newRunIdImpl,
+	nowIso as nowIsoImpl,
+	projectRunsDir as projectRunsDirImpl,
+	recordHistory as recordHistoryImpl,
+	recordHistorySafe as recordHistorySafeImpl,
+	runsRoot as runsRootImpl,
+	runDirFor as runDirForImpl,
+	sanitizeTmuxName as sanitizeTmuxNameImpl,
+	saveState as saveStateImpl,
+	statePathOf as statePathOfImpl,
+	writeFileAtomic as writeFileAtomicImpl,
+	expandHome as expandHomeImpl,
+} from "./state-core.mjs";
+
+export type WorkflowPhase =
+	| "initializing"
+	| "planning"
+	| "awaiting_plan_approval"
+	| "approved"
+	| "implementing"
+	| "implemented"
+	| "auditing"
+	| "changes_requested"
+	| "done"
+	| "blocked"
+	| "aborted";
+
+export interface HistoryEntry {
+	at: string;
+	event: string;
+	detail?: string;
+}
+
+/** Metadata about the detached interactive pi orchestrator session. */
+export interface OrchestratorMeta {
+	pid: number;
+	tmuxSession?: string;
+	tmuxWindowId?: string;
+	tmuxPaneId?: string;
+	sessionDir?: string;
+	sessionId?: string;
+	model?: string;
+	launchMode: "detached" | "inline";
+	startedAt?: string;
+	resumedCount?: number;
+	lastResumedAt?: string;
+}
+
+/** Metadata about the currently running subagent step (planner/worker/reviewer/auditor). */
+export interface ActiveStepMeta {
+	stepId: string;
+	roleName: "planner" | "worker" | "reviewer" | "auditor";
+	model: string;
+	stepDir: string;
+	startedAt: string;
+	timeoutMinutes: number;
+	deadlineAt: string;
+	tmuxSession?: string;
+	tmuxWindow?: string;
+	tmuxWindowId?: string;
+	tmuxPaneId?: string;
+}
+
+export interface RunState {
+	version: 1;
+	runId: string;
+	task: string;
+	cwd: string;
+	createdAt: string;
+	updatedAt: string;
+	phase: WorkflowPhase;
+	planRevision: number;
+	planApproved: boolean;
+	specHash: string | null;
+	plannerConversationId: string | null;
+	auditCycles: number;
+	workerCycles: number;
+	workerRestarts: number;
+	lastVerdict: "APPROVE" | "REJECT" | null;
+	blockedReason: string | null;
+	tmuxSession: string;
+	orchestrator?: OrchestratorMeta | null;
+	activeStep?: ActiveStepMeta | null;
+	history: HistoryEntry[];
+}
+
+export const nowIso = nowIsoImpl;
+export const sanitizeTmuxName = sanitizeTmuxNameImpl;
+export const expandHome = expandHomeImpl;
+export const runsRoot = (cwd: string, config: WorkflowConfig): string => runsRootImpl(cwd, config);
+export const projectRunsDir = (cwd: string, config: WorkflowConfig): string => projectRunsDirImpl(cwd, config);
+export const newRunId = newRunIdImpl;
+export const runDirFor = (cwd: string, config: WorkflowConfig, runId: string): string => runDirForImpl(cwd, config, runId);
+export const statePathOf = statePathOfImpl;
+export const writeFileAtomic = writeFileAtomicImpl;
+export const isProcessAlive = isProcessAliveImpl;
+export const findRunDirById = (runsRootDir: string, runId: string): Promise<string | undefined> => findRunDirByIdImpl(runsRootDir, runId);
+export const assertInsideRoot = (root: string, target: string): boolean => assertInsideRootImpl(root, target);
+
+export async function createRun(
+	cwd: string,
+	config: WorkflowConfig,
+	task: string,
+	runId?: string,
+	opts?: { phase?: WorkflowPhase; launchMode?: "detached" | "inline" },
+): Promise<{ runDir: string; state: RunState }> {
+	return (await createRunImpl(cwd, config, task, runId, opts)) as { runDir: string; state: RunState };
+}
+
+/** Safe run IDs: no traversal ("."/".."/"../"), no separators, bounded length. */
+export function isSafeRunId(id: unknown): boolean {
+	return isSafeRunIdImpl(id as string);
+}
+
+export async function loadState(runDir: string): Promise<RunState> {
+	const raw = await readFile(statePathOf(runDir), "utf8");
+	return JSON.parse(raw) as RunState;
+}
+
+export async function saveState(runDir: string, state: RunState): Promise<void> {
+	await saveStateImpl(runDir, state);
+}
+
+export async function appendEvent(runDir: string, event: string, detail?: unknown): Promise<void> {
+	await appendEventImpl(runDir, event, detail);
+}
+
+export async function recordHistory(runDir: string, state: RunState, event: string, detail?: string): Promise<void> {
+	await recordHistoryImpl(runDir, state, event, detail);
+}
+
+export async function recordHistorySafe(runDir: string, event: string, detail?: string): Promise<void> {
+	await recordHistorySafeImpl(runDir, event, detail);
+}
+
+export async function resolveRunDir(cwd: string, config: WorkflowConfig, runId?: string): Promise<string> {
+	const root = projectRunsDir(cwd, config);
+	if (runId) {
+		if (!isSafeRunId(runId)) {
+			throw new Error(`Invalid workflow run ID "${runId}".`);
+		}
+		const dir = resolve(root, runId);
+		if (!assertInsideRootImpl(root, dir)) {
+			throw new Error(`Invalid workflow run ID "${runId}": resolves outside ${root}`);
+		}
+		if (!existsSync(statePathOf(dir))) throw new Error(`Workflow run "${runId}" not found under ${root}`);
+		return dir;
+	}
+	const currentFile = resolve(root, "current");
+	if (existsSync(currentFile)) {
+		const id = (await readFile(currentFile, "utf8")).trim();
+		if (id && isSafeRunId(id)) {
+			const dir = resolve(root, id);
+			if (assertInsideRootImpl(root, dir) && existsSync(statePathOf(dir))) return dir;
+		}
+	}
+	// Fallback: newest run directory containing state.json
+	if (!existsSync(root)) throw new Error(`No workflow runs found under ${root}. Start one with workflow_start.`);
+	const entries = await readdir(root, { withFileTypes: true });
+	const candidates: { dir: string; mtime: number }[] = [];
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		const dir = resolve(root, entry.name);
+		const sp = statePathOf(dir);
+		if (!existsSync(sp)) continue;
+		const { stat } = await import("node:fs/promises");
+		candidates.push({ dir, mtime: (await stat(sp)).mtimeMs });
+	}
+	candidates.sort((a, b) => b.mtime - a.mtime);
+	if (candidates.length === 0) throw new Error(`No workflow runs found under ${root}. Start one with workflow_start.`);
+	return candidates[0].dir;
+}
+
+export { basename, resolve, sep, randomBytes };

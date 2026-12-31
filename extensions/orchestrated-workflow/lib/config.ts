@@ -1,0 +1,132 @@
+/**
+ * Config types + loader for the orchestrated-workflow extension.
+ *
+ * The actual defaults/merging/validation live in the shared pure-ESM module
+ * `lib/config-core.mjs` so the standalone web viewer / CLI (plain node) and
+ * this TypeScript extension execute identical logic.
+ */
+import {
+	defaultConfig as defaultConfigImpl,
+	loadConfig as loadConfigImpl,
+	mergeConfig as mergeConfigImpl,
+	validateConfig as validateConfigImpl,
+	findBinary as findBinaryImpl,
+	safeJsonConfigForEnv as safeJsonConfigForEnvImpl,
+	PROJECT_CONFIG_REL_PATH as PROJECT_CONFIG_REL_PATH_IMPL,
+	globalConfigPath,
+} from "./config-core.mjs";
+
+export interface AgyRole {
+	kind: "agy";
+	model: string;
+	effort?: "low" | "medium" | "high" | "xhigh" | "max";
+	timeoutMinutes?: number;
+	/** Passed to agy via --settings (merged over global agy settings). */
+	settings?: Record<string, unknown>;
+	extraArgs?: string[];
+}
+
+export interface PiRole {
+	kind: "pi";
+	/** Pi model selector, e.g. "omlx/Qwen4-35B-A3B-oQ4e-mtp" or "deepseek-direct/deepseek-flash". */
+	model: string;
+	thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	timeoutMinutes?: number;
+	tools?: string[];
+	extraArgs?: string[];
+}
+
+export type RoleConfig = AgyRole | PiRole;
+
+export interface OrchestratorRole {
+	kind: "pi";
+	model: string;
+	thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	timeoutMinutes?: number;
+	extraArgs?: string[];
+}
+
+export interface LimitsConfig {
+	maxPlanRevisions: number;
+	maxWorkerReviewCycles: number;
+	maxAuditCycles: number;
+	maxWorkerRestarts: number;
+}
+
+export interface TmuxConfig {
+	enabled: boolean;
+	sessionPrefix: string;
+	orchestratorPrefix: string;
+	remainOnExit: boolean;
+}
+
+export interface ViewerConfig {
+	host: string;
+	port: number;
+	stallThresholdSeconds: number;
+	terminal: "auto" | "terminal" | "iterm" | "ghostty" | "tmux-switch";
+	/** Optional extra Host/Origin allowlist (e.g. Tailscale IP/DNS). */
+	allowedHosts?: string[];
+	/** Optional static token; random 32-byte hex generated per launch if unset. */
+	authToken?: string;
+}
+
+export interface WorkflowConfig {
+	roles: {
+		planner: RoleConfig;
+		auditor: RoleConfig;
+		/** Worker supports kind "pi" or "agy" (RoleConfig), not just PiRole. */
+		worker: RoleConfig;
+		reviewer: RoleConfig;
+		orchestrator: OrchestratorRole;
+	};
+	limits: LimitsConfig;
+	tmux: TmuxConfig;
+	workflow: {
+		runsDir: string;
+		defaultMode: "detached" | "inline";
+	};
+	viewer: ViewerConfig;
+	agyBin?: string;
+	piBin?: string;
+	tmuxBin?: string;
+}
+
+export interface LoadedConfig {
+	config: WorkflowConfig;
+	sources: string[];
+	warnings: string[];
+}
+
+export const PROJECT_CONFIG_REL_PATH = PROJECT_CONFIG_REL_PATH_IMPL as string;
+
+export function defaultConfig(): WorkflowConfig {
+	return defaultConfigImpl() as WorkflowConfig;
+}
+
+export function validateConfig(config: WorkflowConfig, warnings: string[] = []): WorkflowConfig {
+	return validateConfigImpl(config, warnings) as WorkflowConfig;
+}
+
+export function mergeConfig(base: WorkflowConfig, patch: unknown): WorkflowConfig {
+	return mergeConfigImpl(base, patch) as WorkflowConfig;
+}
+
+/**
+ * Load + merge config. Project configs are only trusted when explicitly opted
+ * in (default: false); binary overrides from project configs are always ignored.
+ */
+export async function loadConfig(cwd: string, projectTrusted = false): Promise<LoadedConfig> {
+	const result = (await loadConfigImpl(cwd, projectTrusted)) as { config: WorkflowConfig; sources: string[]; warnings: string[] };
+	return result;
+}
+
+export function safeJsonConfigForEnv(config: WorkflowConfig): string {
+	return safeJsonConfigForEnvImpl(config);
+}
+
+export function findBinary(name: string): string | undefined {
+	return findBinaryImpl(name);
+}
+
+export { globalConfigPath };

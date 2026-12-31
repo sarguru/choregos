@@ -1,0 +1,777 @@
+/**
+ * Web viewer tests (spec scenarios 8 & 9):
+ * - Discovery health classification with a MOCKED tmux inventory (no real tmux).
+ * - Server security on an ephemeral localhost bind (CSRF/Host/traversal/tmux scope)
+ *   and on a simulated non-localhost (Tailscale) bind with mandatory token auth.
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { request as nodeRequest } from "node:http";
+import { connect as netConnect } from "node:net";
+import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createViewerServer } from "../web/server.mjs";
+import { discoverWorkflows } from "../web/discovery.mjs";
+import { defaultConfig } from "../lib/config-core.mjs";
+import { cleanupDir, httpRequest, makeTempDir } from "./helpers.mjs";
+
+function iso(msAgo) {
+	return new Date(Date.now() - msAgo).toISOString();
+}
+
+function makeRun(runsRootDir, projectKey, runId, statePatch) {
+	const runDir = join(runsRootDir, projectKey, runId);
+	mkdirSync(runDir, { recursive: true });
+	const now = new Date().toISOString();
+	const state = {
+		version: 1,
+		runId,
+		task: `fixture ${runId}`,
+		cwd: "/tmp/fake-project",
+		createdAt: now,
+		updatedAt: now,
+		planRevision: 0,
+		auditCycles: 0,
+		workerCycles: 0,
+		workerRestarts: 0,
+		...statePatch,
+	};
+	writeFileSync(join(runDir, "state.json"), JSON.stringify(state, null, 2));
+	return runDir;
+}
+
+function makeStep(runDir, stepId, patch = {}) {
+	const stepDir = join(runDir, "steps", stepId);
+	mkdirSync(stepDir, { recursive: true });
+	writeFileSync(
+		join(stepDir, "step.json"),
+		JSON.stringify(
+			{
+				stepId,
+				status: "running",
+				roleName: patch.roleName ?? "worker",
+				model: "test-model",
+				startedAt: patch.startedAt ?? new Date().toISOString(),
+				timeoutMinutes: 30,
+				tmuxWindowId: patch.tmuxWindowId,
+			},
+			null,
+			2,
+		),
+	);
+	return stepDir;
+}
+
+function pane(sessionName, windowId, paneDead) {
+	return { sessionName, windowId, paneId: `%${windowId.slice(1)}`, paneDead, panePid: 424242, panePath: "/tmp", windowActive: false };
+}
+
+test("discovery classifies stuck/needs_input/running/done and sorts by triage urgency", async (t) => {
+	const base = makeTempDir("wf-web-disc-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	// 1. Dead orchestrator while awaiting_plan_approval -> stuck (dead-orch first).
+	makeRun(runs, "proj-aaaa1111", "run-deadorch", {
+		phase: "awaiting_plan_approval",
+		updatedAt: iso(30 * 60_000),
+		orchestrator: { pid: -1, tmuxSession: "orch-run-deadorch", launchMode: "detached" },
+	});
+
+	// 2. Dead worker pane while implementing -> stuck (pane dead, no exit.code).
+	const r2 = makeRun(runs, "proj-bbbb2222", "run-deadpane", {
+		phase: "implementing",
+		tmuxSession: "wf-run-deadpane",
+		orchestrator: { pid: -1, tmuxSession: "orch-run-deadpane", tmuxWindowId: "@8", launchMode: "detached" },
+		activeStep: {
+			stepId: "worker-c1",
+			roleName: "worker",
+			model: "test-model",
+			stepDir: join(runs, "proj-bbbb2222", "run-deadpane", "steps", "worker-c1"),
+			startedAt: iso(60_000),
+			timeoutMinutes: 30,
+			tmuxSession: "wf-run-deadpane",
+			tmuxWindowId: "@9",
+		},
+	});
+	makeStep(r2, "worker-c1", { roleName: "worker", tmuxWindowId: "@9" });
+
+	// 3. Silent planning step (last log activity 5m ago >= 180s threshold) -> stuck.
+	const r3 = makeRun(runs, "proj-cccc3333", "run-silent", {
+		phase: "planning",
+		tmuxSession: "wf-run-silent",
+		orchestrator: { pid: -1, tmuxSession: "orch-run-silent", tmuxWindowId: "@6", launchMode: "detached" },
+		activeStep: {
+			stepId: "plan-v2",
+			roleName: "planner",
+			model: "test-model",
+			stepDir: join(runs, "proj-cccc3333", "run-silent", "steps", "plan-v2"),
+			startedAt: iso(10 * 60_000),
+			timeoutMinutes: 30,
+			tmuxSession: "wf-run-silent",
+			tmuxWindowId: "@7",
+		},
+	});
+	const stepDir3 = makeStep(r3, "plan-v2", { roleName: "planner", tmuxWindowId: "@7", startedAt: iso(10 * 60_000) });
+	const log3 = join(stepDir3, "progress.log");
+	writeFileSync(log3, "planner researching the repo...\n");
+	const oldTime = new Date(Date.now() - 5 * 60_000);
+	utimesSync(log3, oldTime, oldTime);
+
+	// 4. Live orchestrator awaiting plan approval -> needs_input (orchestrator primary target).
+	makeRun(runs, "proj-dddd4444", "run-approval", {
+		phase: "awaiting_plan_approval",
+		updatedAt: iso(2 * 3600_000),
+		orchestrator: { pid: -1, tmuxSession: "orch-run-approval", tmuxWindowId: "@10", launchMode: "detached" },
+	});
+
+	// 5. Live orchestrator + live active step -> running (subagent primary target).
+	const r5 = makeRun(runs, "proj-eeee5555", "run-active", {
+		phase: "implementing",
+		tmuxSession: "wf-run-active",
+		orchestrator: { pid: -1, tmuxSession: "orch-run-active", tmuxWindowId: "@4", launchMode: "detached" },
+		activeStep: {
+			stepId: "worker-c1",
+			roleName: "worker",
+			model: "test-model",
+			stepDir: join(runs, "proj-eeee5555", "run-active", "steps", "worker-c1"),
+			startedAt: new Date().toISOString(),
+			timeoutMinutes: 30,
+			tmuxSession: "wf-run-active",
+			tmuxWindowId: "@5",
+		},
+	});
+	const stepDir5 = makeStep(r5, "worker-c1", { roleName: "worker", tmuxWindowId: "@5" });
+	writeFileSync(join(stepDir5, "progress.log"), "worker editing files...\n");
+
+	// 6. done with a lingering orchestrator tmux session.
+	makeRun(runs, "proj-ffff6666", "run-done", {
+		phase: "done",
+		tmuxSession: "wf-run-done",
+		orchestrator: { pid: -1, tmuxSession: "orch-run-done", launchMode: "detached" },
+	});
+
+	const inventory = {
+		available: true,
+		sessions: [
+			{ sessionId: "$1", name: "orch-run-deadorch" },
+			{ sessionId: "$2", name: "wf-run-deadpane" },
+			{ sessionId: "$3", name: "orch-run-deadpane" },
+			{ sessionId: "$4", name: "wf-run-silent" },
+			{ sessionId: "$5", name: "orch-run-silent" },
+			{ sessionId: "$6", name: "orch-run-approval" },
+			{ sessionId: "$7", name: "wf-run-active" },
+			{ sessionId: "$8", name: "orch-run-active" },
+			{ sessionId: "$9", name: "orch-run-done" },
+			{ sessionId: "$A", name: "orch-orphan-9" }, // unlinked orphan
+		],
+		windows: [],
+		panes: [
+			pane("orch-run-deadpane", "@8", false), // f2 orchestrator alive
+			pane("wf-run-deadpane", "@9", true), // f2 worker pane DEAD
+			pane("orch-run-silent", "@6", false), // f3 orchestrator alive
+			pane("wf-run-silent", "@7", false), // f3 planner pane alive (but silent)
+			pane("orch-run-approval", "@10", false), // f4 orchestrator alive
+			pane("orch-run-active", "@4", false), // f5 orchestrator alive
+			pane("wf-run-active", "@5", false), // f5 worker pane alive
+		],
+		clients: [],
+	};
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const snapshot = await discoverWorkflows({ config, inventory });
+
+	const order = snapshot.runs.map((r) => `${r.runId}:${r.health}`);
+	assert.deepEqual(order, [
+		"run-deadorch:stuck",
+		"run-silent:stuck",
+		"run-deadpane:stuck",
+		"run-approval:needs_input",
+		"run-active:running",
+		"run-done:done",
+	]);
+
+	const byId = Object.fromEntries(snapshot.runs.map((r) => [r.runId, r]));
+
+	// Dead orchestrator: stuck + resumable, with the exact reason.
+	assert.equal(byId["run-deadorch"].orchestratorAlive, false);
+	assert.equal(byId["run-deadorch"].canResumeOrchestrator, true);
+	assert.ok(
+		byId["run-deadorch"].reasons.some((r) => /Orchestrator exited\/missing while phase=awaiting_plan_approval/.test(r)),
+		`reasons: ${byId["run-deadorch"].reasons.join("; ")}`,
+	);
+
+	// Dead pane: stuck on the dead step pane without exit.code.
+	assert.ok(
+		byId["run-deadpane"].reasons.some((r) => /Active step pane \(@9\) missing or dead without exit\.code/.test(r)),
+		`reasons: ${byId["run-deadpane"].reasons.join("; ")}`,
+	);
+
+	// Silent step: stuck on idle >= stall threshold (180s).
+	assert.ok(
+		byId["run-silent"].reasons.some((r) => /No activity for \d+s \(threshold 180s\)/.test(r)),
+		`reasons: ${byId["run-silent"].reasons.join("; ")}`,
+	);
+
+	// needs_input: live orchestrator waiting for approval; primary target = orchestrator.
+	assert.equal(byId["run-approval"].orchestratorAlive, true);
+	assert.equal(byId["run-approval"].primaryTmuxTarget, "orch-run-approval");
+
+	// running: primary target = live subagent window; orchestrator one click away.
+	assert.equal(byId["run-active"].primaryTmuxTarget, "wf-run-active:@5");
+	assert.equal(byId["run-active"].secondaryTmuxTarget, "orch-run-active");
+
+	// done with lingering tmux.
+	assert.equal(byId["run-done"].lingeringTmux, true);
+
+	// Unlinked orphan tmux session surfaced.
+	assert.ok(snapshot.unlinkedSessions.some((s) => s.name === "orch-orphan-9"), "orphan session must be surfaced");
+});
+
+test("inline-mode runs are never classified as stuck/dead-orchestrator", async (t) => {
+	const base = makeTempDir("wf-web-inline-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const r1 = makeRun(runs, "proj-9999aaaa", "run-inline-active", {
+		phase: "implementing",
+		tmuxSession: "wf-run-inline-active",
+		orchestrator: { pid: -1, tmuxSession: "orch-run-inline-active", launchMode: "inline" },
+		activeStep: {
+			stepId: "worker-c1",
+			roleName: "worker",
+			model: "test-model",
+			stepDir: join(runs, "proj-9999aaaa", "run-inline-active", "steps", "worker-c1"),
+			startedAt: new Date().toISOString(),
+			timeoutMinutes: 30,
+			tmuxSession: "wf-run-inline-active",
+			tmuxWindowId: "@21",
+		},
+	});
+	const stepDir = makeStep(r1, "worker-c1", { roleName: "worker", tmuxWindowId: "@21" });
+	writeFileSync(join(stepDir, "progress.log"), "worker working...\n");
+
+	const inventory = {
+		available: true,
+		sessions: [{ sessionId: "$1", name: "wf-run-inline-active" }],
+		windows: [],
+		panes: [pane("wf-run-inline-active", "@21", false)],
+		clients: [],
+	};
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const snapshot = await discoverWorkflows({ config, inventory });
+	const run = snapshot.runs.find((r) => r.runId === "run-inline-active");
+	assert.ok(run, "inline run must be discovered");
+	assert.notEqual(run.health, "stuck", `inline run must not be stuck: ${run.reasons.join("; ")}`);
+	assert.equal(run.health, "running");
+	assert.equal(run.canResumeOrchestrator, false, "inline runs must never offer an orchestrator resume");
+});
+
+test("server security on localhost bind: token, Origin, Host, traversal, tmux scope", async (t) => {
+	const base = makeTempDir("wf-web-server-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	const runDir = makeRun(runs, "proj-1111aaaa", "run-x", { phase: "awaiting_plan_approval" });
+	writeFileSync(join(runDir, "task.md"), "# Task\n\nhello artifact\n");
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+	const port = info.port;
+	const token = viewer.token;
+
+	// Open GET endpoints on localhost with a valid Host.
+	assert.equal((await httpRequest(port, "/api/health")).status, 200);
+	assert.equal((await httpRequest(port, "/api/workflows")).status, 200);
+
+	// Mutation without X-WF-Token -> 403.
+	assert.equal(
+		(await httpRequest(port, "/api/tmux/send", { method: "POST", body: { target: "wf-run-x:@1", text: "hi" } })).status,
+		403,
+	);
+
+	// Mutation with token but foreign Origin -> 403.
+	assert.equal(
+		(await httpRequest(port, "/api/tmux/send", {
+			method: "POST",
+			headers: { "X-WF-Token": token, Origin: "http://evil.example.com" },
+			body: { target: "wf-run-x:@1", text: "hi" },
+		})).status,
+		403,
+	);
+
+	// Bad Host header -> 403 (DNS-rebinding protection).
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Host: "evil.example.com" } })).status, 403);
+
+	// Artifact path traversal -> 403 (relative escape and absolute path).
+	assert.equal(
+		(await httpRequest(port, "/api/workflows/proj-1111aaaa/run-x/artifact?path=../../../../../../../../../../etc/passwd")).status,
+		403,
+	);
+	assert.equal((await httpRequest(port, "/api/workflows/proj-1111aaaa/run-x/artifact?path=/etc/passwd")).status, 403);
+
+	// Valid artifact read -> 200.
+	const artifact = await httpRequest(port, "/api/workflows/proj-1111aaaa/run-x/artifact?path=task.md");
+	assert.equal(artifact.status, 200);
+	assert.match(JSON.parse(artifact.body).content, /hello artifact/);
+
+	// Non-workflow tmux session mutations -> 403 (send + kill).
+	assert.equal(
+		(await httpRequest(port, "/api/tmux/send", {
+			method: "POST",
+			headers: { "X-WF-Token": token },
+			body: { target: "personal-dev:0", text: "hi" },
+		})).status,
+		403,
+	);
+	assert.equal(
+		(await httpRequest(port, "/api/tmux/kill", {
+			method: "POST",
+			headers: { "X-WF-Token": token },
+			body: { targets: [{ session: "personal-dev" }] },
+		})).status,
+		403,
+	);
+
+	// Malformed Host header (space) -> 400, and the server process stays alive.
+	const malformed = await rawRequest(port, "GET /api/workflows HTTP/1.1\r\nHost: evil example.com\r\nConnection: close\r\n\r\n");
+	assert.equal(malformed.status, 400);
+	assert.equal((await httpRequest(port, "/api/health")).status, 200, "server must survive a malformed Host header");
+
+	// SSE stream opens with the correct content type.
+	const sse = await openSse(port, "/api/events");
+	assert.equal(sse.status, 200);
+	assert.match(String(sse.headers["content-type"] ?? ""), /text\/event-stream/);
+	sse.res.destroy();
+
+	// Dashboard HTML embeds the token in localhost mode.
+	const dash = await httpRequest(port, "/");
+	assert.equal(dash.status, 200);
+	assert.ok(dash.body.includes(token), "localhost dashboard must embed the token");
+
+	// Security headers present.
+	assert.equal(dash.headers["x-content-type-options"], "nosniff");
+	assert.equal(dash.headers["x-frame-options"], "DENY");
+	assert.equal(dash.headers["cache-control"], "no-store");
+});
+
+test("server security on non-localhost (Tailscale-simulated) bind: mandatory token auth", async (t) => {
+	const base = makeTempDir("wf-web-remote-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+
+	const viewer = createViewerServer({
+		config,
+		host: "100.64.0.9", // simulated Tailscale IP
+		port: 0,
+		bindHost: "127.0.0.1", // actually bind loopback for the test
+		remoteMode: true,
+		allowedHosts: ["100.64.0.9"],
+	});
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+	const port = info.port;
+	const token = viewer.token;
+
+	// Health is always open.
+	assert.equal((await httpRequest(port, "/api/health")).status, 200);
+
+	// Unauthenticated requests -> 401 (Host 127.0.0.1:port allowed via bindHost).
+	assert.equal((await httpRequest(port, "/")).status, 401);
+	assert.equal((await httpRequest(port, "/api/workflows")).status, 401);
+
+	// Bad Host -> 403 even with a valid token (Host check precedes auth).
+	assert.equal(
+		(await httpRequest(port, "/api/workflows", { headers: { Host: "evil.example.com", "X-WF-Token": token } })).status,
+		403,
+	);
+
+	// Configured Tailscale host passes the Host check but still requires auth.
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Host: `100.64.0.9:${port}` } })).status, 401);
+
+	// ?token= bootstraps: 302 to / + HttpOnly SameSite=Strict cookie.
+	const bootstrap = await httpRequest(port, `/?token=${encodeURIComponent(token)}`);
+	assert.equal(bootstrap.status, 302);
+	assert.equal(bootstrap.headers.location, "/");
+	const cookie = String(bootstrap.headers["set-cookie"] ?? "");
+	assert.match(cookie, /wf_token=/);
+	assert.match(cookie, /HttpOnly/);
+	assert.match(cookie, /SameSite=Strict/);
+
+	// Invalid token -> 401.
+	assert.equal((await httpRequest(port, "/?token=deadbeef")).status, 401);
+
+	// ?token= bootstraps ONLY on GET /; other endpoints require header/cookie auth.
+	assert.equal((await httpRequest(port, `/api/workflows?token=${encodeURIComponent(token)}`)).status, 401);
+
+	// Bearer / X-WF-Token / cookie all authenticate.
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { "X-WF-Token": token } })).status, 200);
+	const cookieValue = cookie.split(";")[0];
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Cookie: cookieValue } })).status, 200);
+
+	// Authenticated dashboard embeds the token for X-WF-Token fetches.
+	const dash = await httpRequest(port, "/", { headers: { Cookie: cookieValue } });
+	assert.equal(dash.status, 200);
+	assert.ok(dash.body.includes(token));
+});
+
+function openSse(port, path) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const req = nodeRequest({ host: "127.0.0.1", port, path }, (res) => {
+			resolvePromise({ status: res.statusCode, headers: res.headers, res });
+		});
+		req.on("error", rejectPromise);
+		req.end();
+	});
+}
+
+/** Raw-socket HTTP request (allows Host headers Node's client would normalize). */
+function rawRequest(port, raw) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const socket = netConnect({ host: "127.0.0.1", port }, () => socket.write(raw));
+		let data = "";
+		socket.on("data", (d) => (data += d));
+		socket.on("close", () => {
+			const m = data.match(/^HTTP\/\d\.\d (\d{3})/);
+			resolvePromise({ status: m ? Number.parseInt(m[1], 10) : 0, body: data });
+		});
+		socket.on("error", rejectPromise);
+		setTimeout(() => socket.destroy(), 5000).unref?.();
+	});
+}
+test("web/ui.html module script passes node --check (no syntax errors)", async () => {
+	const { readFileSync, writeFileSync } = await import("node:fs");
+	const { spawnSync } = await import("node:child_process");
+	const { EXT_DIR } = await import("./helpers.mjs");
+	const html = readFileSync(join(EXT_DIR, "web/ui.html"), "utf8");
+	const m = html.match(/<script type="module">([\s\S]*?)<\/script>/);
+	assert.ok(m, "ui.html must contain a <script type=\"module\"> block");
+	const dir = makeTempDir("wf-uicheck-");
+	const file = join(dir, "ui-script.mjs");
+	writeFileSync(file, m[1]);
+	const res = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
+	assert.equal(res.status, 0, `ui.html module script must parse: ${res.stderr}`);
+	cleanupDir(dir);
+});
+
+test("tmux session tags are per-session: personal sessions never inherit @wf_role and get 403", async (t) => {
+	const { isolatedTmuxEnv } = await import("./helpers.mjs");
+	const tmuxEnv = isolatedTmuxEnv();
+	t.after(() => tmuxEnv.killServer());
+
+	const base = makeTempDir("wf-tagiso-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	const runDir = makeRun(runs, "proj-1111aaaa", "run-x", { phase: "awaiting_plan_approval" });
+	writeFileSync(join(runDir, "task.md"), "# Task\n\ntag isolation\n");
+
+	// A personal session and a workflow session on the SAME isolated server.
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "personal-dev", "sleep 60"]).status, 0);
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "wf-run-x", "sleep 60"]).status, 0);
+
+	const { tagTmuxSession } = await import("../lib/tmux.mjs");
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	// Production tmux calls inherit process.env; isolatedTmuxEnv pointed
+	// TMUX_TMPDIR at the private server.
+	tagTmuxSession(config, "wf-run-x", { "@wf_role": "run", "@wf_run_id": "run-x" });
+
+	const listing = tmuxEnv.tmux(["list-sessions", "-F", "#{session_name}\t#{@wf_role}"]).stdout;
+	const personalLine = listing.split("\n").find((l) => l.startsWith("personal-dev\t"));
+	const wfLine = listing.split("\n").find((l) => l.startsWith("wf-run-x\t"));
+	assert.ok(personalLine, "personal session must exist");
+	assert.equal(personalLine.split("\t")[1] ?? "", "", "personal session must NOT inherit @wf_role (no server-option leak)");
+	assert.equal(wfLine.split("\t")[1], "run", "workflow session must carry its per-session @wf_role tag");
+
+	// The viewer rejects mutations against the untagged personal session.
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+	const sendRes = await httpRequest(info.port, "/api/tmux/send", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { target: "personal-dev:0", text: "hi" },
+	});
+	assert.equal(sendRes.status, 403);
+	const killRes = await httpRequest(info.port, "/api/tmux/kill", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { targets: [{ session: "personal-dev" }] },
+	});
+	assert.equal(killRes.status, 403);
+});
+
+test("/api/tmux/kill stepPidPath containment: only step.pid/orch.pid inside runsRoot", async (t) => {
+	const base = makeTempDir("wf-killpid-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	makeRun(runs, "proj-1111aaaa", "run-x", { phase: "implementing" });
+	// A real step.pid inside the runs root (dead PID from a short-lived child).
+	const { spawnSync } = await import("node:child_process");
+	const deadPid = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid;
+	const stepDir = join(runs, "proj-1111aaaa", "run-x", "workers", "cycle-1");
+	mkdirSync(stepDir, { recursive: true });
+	const goodPidPath = join(stepDir, "step.pid");
+	writeFileSync(goodPidPath, String(deadPid));
+	// A step.pid OUTSIDE the runs root and a wrong-basename file inside it.
+	const outsideDir = makeTempDir("wf-outside-");
+	t.after(() => cleanupDir(outsideDir));
+	const outsidePidPath = join(outsideDir, "step.pid");
+	writeFileSync(outsidePidPath, String(deadPid));
+	const wrongName = join(runs, "proj-1111aaaa", "run-x", "other.pid");
+	writeFileSync(wrongName, String(deadPid));
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	// step.pid outside runsRoot -> 403.
+	assert.equal(
+		(await httpRequest(info.port, "/api/tmux/kill", {
+			method: "POST",
+			headers: { "X-WF-Token": viewer.token },
+			body: { targets: [{ session: "wf-run-x", stepPidPath: outsidePidPath }] },
+		})).status,
+		403,
+	);
+	// Wrong basename inside runsRoot -> 403.
+	assert.equal(
+		(await httpRequest(info.port, "/api/tmux/kill", {
+			method: "POST",
+			headers: { "X-WF-Token": viewer.token },
+			body: { targets: [{ session: "wf-run-x", stepPidPath: wrongName }] },
+		})).status,
+		403,
+	);
+	// Nonexistent path -> 403.
+	assert.equal(
+		(await httpRequest(info.port, "/api/tmux/kill", {
+			method: "POST",
+			headers: { "X-WF-Token": viewer.token },
+			body: { targets: [{ session: "wf-run-x", stepPidPath: join(runs, "proj-1111aaaa", "run-x", "missing.pid") }] },
+		})).status,
+		403,
+	);
+	// Valid step.pid inside runsRoot -> accepted (200).
+	const ok = await httpRequest(info.port, "/api/tmux/kill", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { targets: [{ session: "wf-run-x", stepPidPath: goodPidPath }] },
+	});
+	assert.equal(ok.status, 200);
+});
+
+test("SSE: newly connected clients immediately receive the current snapshot", async (t) => {
+	const base = makeTempDir("wf-sse-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	makeRun(runs, "proj-1111aaaa", "run-x", { phase: "awaiting_plan_approval" });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	// Client 1 connects and consumes the first snapshot (populating the dedupe key).
+	const sse1 = await openSse(info.port, "/api/events");
+	assert.equal(sse1.status, 200);
+	const first = await readSseSnapshot(sse1.res);
+	assert.ok(first, "first client must receive a snapshot");
+	sse1.res.destroy();
+
+	// Give the server a moment, then connect client 2: even though the state is
+	// unchanged (generatedAt excluded from the diff key), client 2 must still get
+	// the current snapshot directly instead of waiting for a state change.
+	await new Promise((r) => setTimeout(r, 300));
+	const sse2 = await openSse(info.port, "/api/events");
+	assert.equal(sse2.status, 200);
+	// SSE responses must carry the same security headers as every other endpoint.
+	assert.equal(sse2.headers["x-content-type-options"], "nosniff");
+	assert.equal(sse2.headers["x-frame-options"], "DENY");
+	const second = await readSseSnapshot(sse2.res);
+	assert.ok(second, "second client must receive the initial snapshot immediately");
+	assert.equal(JSON.parse(second).runs.length, 1);
+	sse2.res.destroy();
+});
+
+/** Read one `event: snapshot` frame from an SSE response stream. */
+function readSseSnapshot(res, timeoutMs = 5000) {
+	return new Promise((resolvePromise) => {
+		let buf = "";
+		const timer = setTimeout(() => {
+			res.destroy();
+			resolvePromise(null);
+		}, timeoutMs);
+		res.on("data", (chunk) => {
+			buf += chunk;
+			const m = buf.match(/event: snapshot\ndata: ([^\n]+)\n\n/);
+			if (m) {
+				clearTimeout(timer);
+				resolvePromise(m[1]);
+			}
+		});
+		res.on("error", () => {
+			clearTimeout(timer);
+			resolvePromise(null);
+		});
+	});
+}
+
+test("allowedHosts bare DNS entries accept Host/Origin with :port (Tailscale POST)", async (t) => {
+	const base = makeTempDir("wf-web-allowed-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	makeRun(runs, "proj-2222bbbb", "run-ts", { phase: "auditing" });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+
+	const viewer = createViewerServer({
+		config,
+		host: "my-machine.tailnet-1234.ts.net", // bare DNS name (no :port) in config
+		port: 0,
+		bindHost: "127.0.0.1", // actually bind loopback for the test
+		remoteMode: true,
+		allowedHosts: ["my-machine.tailnet-1234.ts.net"],
+	});
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+	const port = info.port;
+	const token = viewer.token;
+
+	// Authenticated POST with BOTH Host and Origin set to the bare allowedHosts
+	// DNS name (+ port): browsers send `Origin: http://<host>:<port>`, so the
+	// port-suffixed form must be in the allowed set (regression: 403 foreign Origin).
+	const ok = await httpRequest(port, "/api/workflows/proj-2222bbbb/run-ts/recover", {
+		method: "POST",
+		headers: {
+			Host: `my-machine.tailnet-1234.ts.net:${port}`,
+			Origin: `http://my-machine.tailnet-1234.ts.net:${port}`,
+			"X-WF-Token": token,
+		},
+		body: {},
+	});
+	assert.equal(ok.status, 200, `authenticated POST via bare allowedHost must succeed: ${ok.body}`);
+	assert.equal(JSON.parse(ok.body).phase, "implemented");
+
+	// Foreign Origin still rejected even with a valid token.
+	const foreign = await httpRequest(port, "/api/workflows/proj-2222bbbb/run-ts/recover", {
+		method: "POST",
+		headers: { Host: `my-machine.tailnet-1234.ts.net:${port}`, Origin: "http://evil.example.com", "X-WF-Token": token },
+		body: {},
+	});
+	assert.equal(foreign.status, 403);
+
+	// Bare Host without port also passes the HOST check (401 = auth required,
+	// not 403 = host rejected); with the token it succeeds.
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Host: "my-machine.tailnet-1234.ts.net" } })).status, 401);
+	assert.equal(
+		(await httpRequest(port, "/api/workflows", { headers: { Host: "my-machine.tailnet-1234.ts.net", "X-WF-Token": token } })).status,
+		200,
+	);
+
+	// Unrelated host with port is still rejected (no wildcard port acceptance).
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Host: `evil.example.com:${port}`, "X-WF-Token": token } })).status, 403);
+});
+
+test("custom authToken containing $' and </script> is safely embedded in the dashboard", async (t) => {
+	const base = makeTempDir("wf-web-token-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+
+	// A nasty token: `$'` is a String.replace replacement pattern (would inject
+	// the post-match HTML) and `</script>` would break out of the script tag.
+	const nastyToken = "tok$'&en</script><script>alert(1)</script>";
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0, authToken: nastyToken });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	const dash = await httpRequest(info.port, "/");
+	assert.equal(dash.status, 200);
+	// The RAW token (with a literal </script>) must never appear in the HTML...
+	assert.ok(!dash.body.includes("tok$'&en</script>"), "raw token must not break out of the script tag");
+	// ...instead "<" is escaped as < and $-patterns are not interpreted.
+	assert.ok(dash.body.includes("tok$'&en\\u003c/script"), "token must be embedded with < escaped as \\u003c");
+
+	// The served dashboard script still parses cleanly with the nasty token.
+	const { spawnSync } = await import("node:child_process");
+	const m = dash.body.match(/<script type="module">([\s\S]*?)<\/script>/);
+	assert.ok(m, "dashboard must contain a module script");
+	const dir = makeTempDir("wf-uicheck-");
+	t.after(() => cleanupDir(dir));
+	const file = join(dir, "ui-script.mjs");
+	writeFileSync(file, m[1]);
+	const res = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
+	assert.equal(res.status, 0, `dashboard script must parse with the nasty token: ${res.stderr}`);
+
+	// The raw token still authenticates mutations (header compare is on the raw value).
+	assert.equal((await httpRequest(info.port, "/api/workflows", { headers: { "X-WF-Token": nastyToken } })).status, 200);
+});
+
+test("discovery scopes step pane lookup to the run's tmux session (recycled @N)", async (t) => {
+	const base = makeTempDir("wf-disc-scope-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	const runDir = makeRun(runs, "proj-3333cccc", "run-recycle", {
+		phase: "implementing",
+		tmuxSession: "wf-run-recycle",
+		activeStep: {
+			stepId: "worker-c1",
+			roleName: "worker",
+			model: "test-model",
+			stepDir: join(runs, "proj-3333cccc", "run-recycle", "workers", "cycle-1"),
+			startedAt: new Date().toISOString(),
+			timeoutMinutes: 45,
+			deadlineAt: new Date(Date.now() + 60_000).toISOString(),
+			tmuxSession: "wf-run-recycle",
+			tmuxWindowId: "@1",
+		},
+	});
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	// The @1 window id was RECYCLED: it now belongs to an unrelated personal
+	// session, not the run's wf-run-recycle session.
+	const inventory = {
+		available: true,
+		sessions: [{ sessionId: "$1", name: "personal-dev" }],
+		windows: [],
+		panes: [pane("personal-dev", "@1", false)],
+		clients: [],
+	};
+
+	const snapshot = await discoverWorkflows({ config, inventory });
+	const run = snapshot.runs.find((r) => r.runId === "run-recycle");
+	assert.ok(run, "run must be discovered");
+	// The personal session's pane must NOT be attributed to this run: the step
+	// pane is missing => stuck (not "running" with a foreign-session target).
+	assert.equal(run.health, "stuck", `reasons: ${run.reasons.join("; ")}`);
+	assert.ok(run.reasons.some((r) => /missing or dead/.test(r)), `reasons: ${run.reasons.join("; ")}`);
+	assert.notEqual(run.primaryTmuxTarget, "personal-dev:@1", "must never target a foreign personal session");
+});

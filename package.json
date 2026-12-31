@@ -1,0 +1,36 @@
+{
+  "name": "pi-orchestrated-workflow",
+  "version": "0.1.0",
+  "description": "Orchestrated plan -> human approval -> worker (+ fresh-context reviewer) -> senior auditor workflow for pi, with detached resumable tmux orchestrators and a lightweight web viewer with one-click tmux jump.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Sarguru Nathan",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "tmux",
+    "workflow",
+    "orchestrator",
+    "subagent",
+    "multi-agent"
+  ],
+  "files": [
+    "extensions/orchestrated-workflow",
+    "skills/orchestrated-workflow",
+    "examples/workflow.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/orchestrated-workflow/index.ts"
+    ],
+    "skills": [
+      "./skills/orchestrated-workflow"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}
