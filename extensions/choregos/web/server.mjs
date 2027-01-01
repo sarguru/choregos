@@ -602,6 +602,7 @@ export function createViewerServer(options = {}) {
 
 			return sendText(res, 404, "Not found");
 		} catch (error) {
+			console.error("viewer: request failed:", path, error);
 			return sendText(res, 500, error instanceof Error ? error.message : String(error));
 		}
 	});

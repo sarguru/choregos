@@ -168,7 +168,7 @@ export async function discoverWorkflows(opts = {}) {
 	const runPrefix = config.tmux?.sessionPrefix ?? "cg";
 	const unlinkedSessions = (inventory.sessions ?? [])
 		.filter((s) => !knownSessions.has(s.name))
-		.filter((s) => s.wfRole || s.name.startsWith(`${orchPrefix}-`) || s.name.startsWith(`${runPrefix}-`))
+		.filter((s) => s.wfRole || (typeof s.name === "string" && (s.name.startsWith(`${orchPrefix}-`) || s.name.startsWith(`${runPrefix}-`))))
 		.map((s) => ({
 			name: s.name,
 			wfRole: s.wfRole,

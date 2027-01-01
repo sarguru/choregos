@@ -60,7 +60,11 @@ function parseFlags(argv, known) {
 			positional.push(...argv.slice(i + 1));
 			break;
 		}
-		const match = known.find((k) => k.flag === arg || (k.short && k.short === arg));
+		let match = known.find((k) => k.flag === arg || (k.short && k.short === arg));
+		// Tolerate single-dash long options (e.g. `-status` for `--status`).
+		if (!match && arg.startsWith("-") && !arg.startsWith("--")) {
+			match = known.find((k) => k.flag === `--${arg.slice(1)}`);
+		}
 		if (match) {
 			if (match.boolean) {
 				flags[match.key] = true;
@@ -230,7 +234,7 @@ async function cmdUi(argv) {
 	// foreground instead of re-spawning another background process (infinite loop).
 	if (flags.background && process.env.WF_UI_CHILD !== "1") {
 		if (status.running) {
-			console.log(`Viewer already running: pid ${status.pid} at ${status.url}`);
+			console.log(`Viewer already running: pid ${status.pid} at ${viewerUrl(status)}`);
 			if (flags.open) openBrowser(viewerUrl(status));
 			return;
 		}
@@ -255,7 +259,7 @@ async function cmdUi(argv) {
 	}
 
 	if (status.running && status.pid !== process.pid) {
-		console.log(`Viewer already running: pid ${status.pid} at ${status.url}`);
+		console.log(`Viewer already running: pid ${status.pid} at ${viewerUrl(status)}`);
 		if (flags.open) openBrowser(viewerUrl(status));
 		return;
 	}
