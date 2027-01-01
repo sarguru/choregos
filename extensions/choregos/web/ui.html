@@ -75,6 +75,7 @@
   <div class="filters" id="filters"></div>
   <input id="search" placeholder="Search… ( / )" autocomplete="off" />
   <span id="sseStatus">connecting…</span>
+  <span id="roBadge" class="pill" style="display:none;" title="Open with `choregos ui --open` for authenticated (read-write) access">read-only · open via `choregos ui --open`</span>
   <button id="cleanupBtn" class="filters" style="background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px;">Clean lingering tmux</button>
 </header>
 <main id="cards"></main>
@@ -118,7 +119,10 @@ function toast(msg, ms = 4000) {
 }
 
 async function api(path, opts = {}) {
-  const headers = { "X-WF-Token": TOKEN, ...(opts.headers ?? {}) };
+  // Only attach the auth header when a token was embedded (Phase 0: an
+  // unauthenticated localhost GET / receives TOKEN = "" and a read-only UI).
+  const headers = { ...(opts.headers ?? {}) };
+  if (TOKEN) headers["X-WF-Token"] = TOKEN;
   if (opts.body) headers["Content-Type"] = "application/json";
   const res = await fetch(path, { ...opts, headers });
   if (!res.ok) {
@@ -212,7 +216,7 @@ function renderCards() {
           s.wfRunId ? el("span", { class: "runid" }, `run ${s.wfRunId}`) : null),
         el("div", { class: "actions" },
           el("button", { onclick: () => tmuxOpen(s.name) }, "Open"),
-          el("button", { onclick: () => copyText(`tmux attach -t ${s.name}`) }, "Copy tmux attach"),
+          el("button", { onclick: () => copyText(attachCommandFor(s.name)) }, "Copy tmux attach"),
           el("button", { class: "danger", onclick: () => tmuxKillSession(s.name) }, "Kill session"))));
     }
     return;
@@ -270,16 +274,22 @@ function isAgentWindowTarget(run) {
 }
 
 /**
- * Attach command for a tmux target. `tmux attach -t <session>:<window>` is NOT
- * valid for showing a specific window; select the window first, then attach to
- * the session ("=" forces exact-session matching).
+ * Attach command for a tmux target on the dedicated choregos socket
+ * (`tmux -L <socket>`; never the user's default personal tmux server).
+ * `tmux attach -t <session>:<window>` is NOT valid for showing a specific
+ * window; select the window first, then attach to the session ("=" forces
+ * exact-session matching).
  */
+function tmuxSocket() {
+  return state.snapshot?.tmuxSocket || "choregos";
+}
 function attachCommandFor(target) {
+  const cmd = `tmux -L ${tmuxSocket()}`;
   if (target.includes(":")) {
     const [s, w] = target.split(":");
-    return `tmux select-window -t ${s}:${w} && tmux attach -t =${s}`;
+    return `${cmd} select-window -t ${s}:${w} && ${cmd} attach -t =${s}`;
   }
-  return `tmux attach -t ${target}`;
+  return `${cmd} attach -t ${target}`;
 }
 
 function render() {
@@ -671,6 +681,11 @@ $("#dClose").addEventListener("click", closeDrawer);
 
 connectSSE();
 refresh();
+if (!TOKEN) {
+  // Unauthenticated view (localhost, no token embedded): read-only.
+  $("#roBadge").style.display = "";
+  toast("Read-only view — open via `choregos ui --open` (or `choregos ui --status`) for full access.", 6000);
+}
 </script>
 </body>
 </html>

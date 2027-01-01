@@ -54,7 +54,7 @@ Config lives at `~/.pi/agent/workflow.json` (optional project overrides in `<rep
 By default (`workflow.defaultMode = "detached"`) the pi session where you type a task acts only as a **launcher**:
 
 1. `workflow_start` (or `/workflow <task>`, or `choregos <task>`) creates the run and spawns a **fully detached** interactive pi orchestrator in its own tmux session `orch-<runId>`.
-2. The launcher returns immediately with the run id, `tmux attach -t orch-<runId>`, and viewer instructions. **Closing or killing the launcher session never disturbs the workflow** (the orchestrator runs inside the tmux server's process tree with zero inherited fds/TTYs).
+2. The launcher returns immediately with the run id, `tmux -L choregos attach -t orch-<runId>`, and viewer instructions. **Closing or killing the launcher session never disturbs the workflow** (the orchestrator runs inside the tmux server's process tree with zero inherited fds/TTYs).
 3. Inside `orch-<runId>` the orchestrator attaches to the run, runs the planner, presents the plan for your approval, then drives implement -> audit -> done.
 4. If the orchestrator dies (crash, killed pane), the run is detected as **stuck** and can be revived with `workflow_resume` / `choregos resume <runId>` — reusing the exact pi conversation (`--session-dir/--session-id`) or starting fresh (`mode: "fresh"`).
 
@@ -107,11 +107,11 @@ Artifacts per run: `state.json`, `events.jsonl`, `task.md`, `plan.md`, `spec.md`
 A zero-dependency local dashboard (default `http://127.0.0.1:7745`) that discovers **all** workflow runs machine-wide:
 
 - Health classification (`stuck` / `needs_input` / `running` / `done`/`aborted`) with exact reasons: dead orchestrator, dead step pane, silent logs past `viewer.stallThresholdSeconds`, awaiting approval.
-- Urgency-sorted cards with live 3-line previews, one-click **Open Orchestrator** / **Open Agent Window** (native Terminal.app jump via tmux TTY matching, with iTerm/Ghostty/tmux-switch options), **Copy `tmux attach`**, **Resume Orchestrator**.
+- Urgency-sorted cards with live 3-line previews, one-click **Open Orchestrator** / **Open Agent Window** (native Terminal.app jump via tmux TTY matching, with iTerm/Ghostty/tmux-switch options), **Copy `tmux -L choregos attach`**, **Resume Orchestrator**.
 - Slide-out inspector: live ANSI pane view with send-keys (Enter/Ctrl-C/Escape), Plan/Spec/Diff/Audit/Logs/Timeline artifact tabs, recovery & abort controls, bulk lingering-tmux cleanup.
 - `choregos ls [--json]` prints the same triage table in the shell; `/workflow-ui [open|status|stop]` manages the server from pi.
 
-**Tailscale / non-localhost exposure**: set `viewer.host` to your Tailscale IP/DNS (and optionally `viewer.allowedHosts`). When bound non-localhost, every endpoint except `/api/health` requires the server token (`X-WF-Token`, `Authorization: Bearer`, cookie, or `?token=` bootstrap redirect); a random 32-byte token is generated per launch unless `viewer.authToken` is set. The startup URL with token is printed.
+**Tailscale / non-localhost exposure**: set `viewer.host` to your Tailscale IP/DNS (and optionally `viewer.allowedHosts`). When bound non-localhost, every endpoint except `/api/health` requires the server token (`X-WF-Token`, `Authorization: Bearer`, cookie, or `?token=` bootstrap redirect); a random 32-byte token is generated per launch unless `viewer.authToken` is set. The startup URL with token is printed. **Localhost hardening**: every endpoint except `GET /api/health` is readable without a token on localhost, but ALL mutations (pane control, key injection, run actions) require an explicit `X-WF-Token` / `Authorization: Bearer` header plus a same-origin (or absent) `Origin` — cookie-only or Origin-less POSTs are rejected, and an unauthenticated `GET /` serves a read-only dashboard that never embeds the token. `choregos ui --open` / `--status` always print and open the authenticated `?token=` URL.
 
 ## Usage
 
@@ -120,7 +120,7 @@ A zero-dependency local dashboard (default `http://127.0.0.1:7745`) that discove
 - `choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]` revives a dead orchestrator.
 - `choregos ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]` manages the viewer.
 - `choregos ls [--json]` shows machine-wide status, stuck-first.
-- Attach to watch subagents: `tmux attach -t cg-<runId>` (detach: `Ctrl-b d`). The orchestrator lives in `tmux attach -t orch-<runId>`.
+- Attach to watch subagents: `tmux -L choregos attach -t cg-<runId>` (detach: `Ctrl-b d`). The orchestrator lives in `tmux -L choregos attach -t orch-<runId>`. Note: all choregos sessions run on the DEDICATED tmux socket (`tmux -L choregos`, configurable via `tmux.socket`), fully isolated from your personal tmux sessions on the default socket.
 
 ## Tools
 

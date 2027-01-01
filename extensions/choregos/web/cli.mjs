@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "../lib/config-core.mjs";
 import { createRun, findRunDirById, runsRoot } from "../lib/state-core.mjs";
 import { spawnDetachedOrchestrator, resumeOrchestrator } from "../lib/orchestrator.mjs";
-import { resolveTmuxBin } from "../lib/tmux.mjs";
+import { formatTmuxAttach, resolveTmuxBin, tmuxSocketArgs } from "../lib/tmux.mjs";
 import { discoverWorkflows } from "./discovery.mjs";
 import { createViewerServer, viewerStatus } from "./server.mjs";
 
@@ -117,7 +117,7 @@ async function cmdStart(argv) {
 	if (flags.attach) {
 		const { execFileSync } = await import("node:child_process");
 		try {
-			execFileSync(tmuxBin, ["attach-session", "-t", `=${spawned.orchestratorSession}`], { stdio: "inherit" });
+			execFileSync(tmuxBin, [...tmuxSocketArgs(config), "attach-session", "-t", `=${spawned.orchestratorSession}`], { stdio: "inherit" });
 		} catch {
 			/* user detached */
 		}
@@ -169,7 +169,7 @@ async function cmdResume(argv) {
 	if (flags.attach) {
 		const tmuxBin = resolveTmuxBin(config);
 		try {
-			spawnSync(tmuxBin, ["attach-session", "-t", `=${result.orchestratorSession}`], { stdio: "inherit" });
+			spawnSync(tmuxBin, [...tmuxSocketArgs(config), "attach-session", "-t", `=${result.orchestratorSession}`], { stdio: "inherit" });
 		} catch {
 			/* user detached */
 		}
@@ -201,7 +201,7 @@ async function cmdUi(argv) {
 	if (flags.status) {
 		if (status.running) {
 			console.log(`Viewer running: pid ${status.pid} at ${status.url}`);
-			console.log(`Authenticated URL: ${viewerUrl(status)}`);
+			if (status.token) console.log(`Authenticated URL: ${viewerUrl(status)}`);
 		} else if (status.lockPresent) {
 			console.error("Viewer is not running but a stale lock exists (delete <runsRoot>/.viewer.json if needed). Start it with: choregos ui");
 			process.exit(1);
@@ -263,10 +263,10 @@ async function cmdUi(argv) {
 	const viewer = createViewerServer({ config });
 	const info = await viewer.start();
 	console.log(`Theatron viewer: ${info.url}`);
-	if (viewer.remoteMode) {
-		console.log(`Authenticated URL: ${info.authenticatedUrl}`);
-	}
-	if (flags.open) openBrowser(viewer.remoteMode ? info.authenticatedUrl : info.url);
+	// The authenticated URL (?token= cookie bootstrap) works in BOTH localhost and
+	// remote mode: --open/--status always use it so mutations work seamlessly.
+	console.log(`Authenticated URL: ${info.authenticatedUrl}`);
+	if (flags.open) openBrowser(info.authenticatedUrl);
 	console.log("Press Ctrl-C to stop.");
 
 	let shuttingDown = false;
@@ -286,8 +286,9 @@ async function cmdUi(argv) {
 	setInterval(() => {}, 1 << 30);
 }
 
+/** Authenticated URL for a running viewer (always includes the token when present). */
 function viewerUrl(status) {
-	return status?.remoteMode && status?.token ? `${status.url}/?token=${encodeURIComponent(status.token)}` : status?.url;
+	return status?.token ? `${status.url}/?token=${encodeURIComponent(status.token)}` : status?.url;
 }
 
 function openBrowser(url) {
@@ -300,16 +301,11 @@ function openBrowser(url) {
 }
 
 /**
- * Attach command for a tmux target. `tmux attach -t <session>:<window>` does
- * not show a specific window; select the window first, then attach to the
- * session ("=" forces exact-session matching).
+ * Attach command for a tmux target on the dedicated choregos socket
+ * (`tmux -L <socket>`; never the user's default tmux server).
  */
-function attachCommandFor(target) {
-	if (target.includes(":")) {
-		const [s, w] = target.split(":");
-		return `tmux select-window -t ${s}:${w} && tmux attach -t =${s}`;
-	}
-	return `tmux attach -t ${target}`;
+function attachCommandFor(config, target) {
+	return formatTmuxAttach(config, target);
 }
 
 async function cmdLs(argv) {
@@ -338,7 +334,7 @@ async function cmdLs(argv) {
 			console.log(`             orchestrator: ${run.orchestrator.tmuxSession} (${run.orchestratorAlive ? "live" : "DEAD"})`);
 		}
 		if (run.primaryTmuxTarget) {
-			console.log(`             jump: ${attachCommandFor(run.primaryTmuxTarget)}`);
+			console.log(`             jump: ${attachCommandFor(config, run.primaryTmuxTarget)}`);
 		}
 	}
 	if (snapshot.unlinkedSessions.length) {

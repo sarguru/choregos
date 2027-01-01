@@ -353,10 +353,15 @@ test("server security on localhost bind: token, Origin, Host, traversal, tmux sc
 	assert.match(String(sse.headers["content-type"] ?? ""), /text\/event-stream/);
 	sse.res.destroy();
 
-	// Dashboard HTML embeds the token in localhost mode.
-	const dash = await httpRequest(port, "/");
+	// Phase 0: unauthenticated localhost GET / is a read-only dashboard and must
+	// NEVER embed the server token; authenticated GET / does (safely escaped).
+	const dashAnon = await httpRequest(port, "/");
+	assert.equal(dashAnon.status, 200);
+	assert.ok(!dashAnon.body.includes(token), "unauthenticated localhost dashboard must NOT leak the token");
+	assert.match(dashAnon.body, /const TOKEN = ""/);
+	const dash = await httpRequest(port, "/", { headers: { "X-WF-Token": token } });
 	assert.equal(dash.status, 200);
-	assert.ok(dash.body.includes(token), "localhost dashboard must embed the token");
+	assert.ok(dash.body.includes(token), "authenticated dashboard must embed the token");
 
 	// Security headers present.
 	assert.equal(dash.headers["x-content-type-options"], "nosniff");
@@ -711,7 +716,14 @@ test("custom authToken containing $' and </script> is safely embedded in the das
 	const info = await viewer.start();
 	t.after(() => viewer.stop());
 
-	const dash = await httpRequest(info.port, "/");
+	// Phase 0: unauthenticated GET / must not leak the token at all.
+	const anon = await httpRequest(info.port, "/");
+	assert.equal(anon.status, 200);
+	assert.ok(!anon.body.includes(nastyToken), "unauthenticated dashboard must not contain the token");
+	assert.ok(!anon.body.includes("tok$'&en"), "unauthenticated dashboard must not contain any part of the token");
+
+	// Authenticated GET / embeds it safely.
+	const dash = await httpRequest(info.port, "/", { headers: { "X-WF-Token": nastyToken } });
 	assert.equal(dash.status, 200);
 	// The RAW token (with a literal </script>) must never appear in the HTML...
 	assert.ok(!dash.body.includes("tok$'&en</script>"), "raw token must not break out of the script tag");
@@ -774,4 +786,198 @@ test("discovery scopes step pane lookup to the run's tmux session (recycled @N)"
 	assert.equal(run.health, "stuck", `reasons: ${run.reasons.join("; ")}`);
 	assert.ok(run.reasons.some((r) => /missing or dead/.test(r)), `reasons: ${run.reasons.join("; ")}`);
 	assert.notEqual(run.primaryTmuxTarget, "personal-dev:@1", "must never target a foreign personal session");
+});
+
+// ---------------------------------------------------------------------------
+// Phase 0 security: mutation auth hardening (localhost + remoteMode)
+// ---------------------------------------------------------------------------
+
+test("Phase 0: localhost mutations require explicit header token; cookie bootstrap works; GET / never leaks the token", async (t) => {
+	const base = makeTempDir("wf-web-auth-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	makeRun(runs, "proj-1111aaaa", "run-audit", { phase: "auditing" });
+	makeRun(runs, "proj-1111aaaa", "run-abort", { phase: "implementing" });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+	const port = info.port;
+	const token = viewer.token;
+
+	// (a) Unauthenticated POST with NO Origin header -> 403 on every mutation.
+	for (const [path, body] of [
+		["/api/tmux/send", { target: "cg-run-abort:@1", text: "hi" }],
+		["/api/tmux/open", { session: "cg-run-abort" }],
+		["/api/tmux/kill", { targets: [{ session: "cg-run-abort" }] }],
+		["/api/workflows/proj-1111aaaa/run-abort/recover", {}],
+		["/api/workflows/proj-1111aaaa/run-abort/abort", {}],
+		["/api/workflows/proj-1111aaaa/run-audit/resume-orchestrator", {}],
+	]) {
+		const res = await httpRequest(port, path, { method: "POST", body });
+		assert.equal(res.status, 403, `unauthenticated POST ${path} must be 403 (got ${res.status})`);
+	}
+
+	// (b) GET / without auth: read-only 200, token never embedded.
+	const anon = await httpRequest(port, "/");
+	assert.equal(anon.status, 200);
+	assert.ok(!anon.body.includes(token), "unauthenticated GET / must not leak the token");
+
+	// (c) Cookie bootstrap on localhost: 302 + HttpOnly SameSite=Strict cookie,
+	// then GET / WITH the cookie embeds the token.
+	const bootstrap = await httpRequest(port, `/?token=${encodeURIComponent(token)}`);
+	assert.equal(bootstrap.status, 302);
+	assert.equal(bootstrap.headers.location, "/");
+	const cookie = String(bootstrap.headers["set-cookie"] ?? "");
+	assert.match(cookie, /wf_token=/);
+	assert.match(cookie, /HttpOnly/);
+	assert.match(cookie, /SameSite=Strict/);
+	assert.equal(bootstrap.headers["cache-control"], "no-store");
+	const cookieValue = cookie.split(";")[0];
+	const dashCookie = await httpRequest(port, "/", { headers: { Cookie: cookieValue } });
+	assert.equal(dashCookie.status, 200);
+	assert.ok(dashCookie.body.includes(token), "cookie-authenticated GET / must embed the token");
+	// Non-GET ?token= never bootstraps.
+	assert.equal((await httpRequest(port, `/?token=${encodeURIComponent(token)}`, { method: "POST", body: {} })).status, 403);
+	// Invalid token bootstrap -> 401.
+	assert.equal((await httpRequest(port, "/?token=zzzz")).status, 401);
+
+	// (d) Cookie-only POST (valid wf_token cookie, NO header token, no Origin) -> 403.
+	const cookieOnly = await httpRequest(port, "/api/workflows/proj-1111aaaa/run-abort/recover", {
+		method: "POST",
+		headers: { Cookie: cookieValue },
+		body: {},
+	});
+	assert.equal(cookieOnly.status, 403, "cookie-only mutation must be rejected (CSRF/absent-Origin replay)");
+	// ...with a same-origin header it is STILL rejected (header token required).
+	const cookieOnlyOrigin = await httpRequest(port, "/api/workflows/proj-1111aaaa/run-abort/recover", {
+		method: "POST",
+		headers: { Cookie: cookieValue, Origin: `http://127.0.0.1:${port}` },
+		body: {},
+	});
+	assert.equal(cookieOnlyOrigin.status, 403);
+
+	// (e) POST /api/health without token -> 403 (health is open for GET/HEAD only).
+	assert.equal((await httpRequest(port, "/api/health", { method: "POST", body: {} })).status, 403);
+	assert.equal((await httpRequest(port, "/api/health")).status, 200);
+
+	// (f) Malformed percent-encoding in the cookie must not crash the server.
+	const malformed = await httpRequest(port, "/api/tmux/send", {
+		method: "POST",
+		headers: { Cookie: "wf_token=%ZZ" },
+		body: { target: "cg-run-abort:@1", text: "hi" },
+	});
+	assert.equal(malformed.status, 403);
+	assert.equal((await httpRequest(port, "/api/health")).status, 200, "server must survive a malformed cookie");
+
+	// (g) Authenticated POST with X-WF-Token succeeds for workflow-managed targets...
+	const ok = await httpRequest(port, "/api/workflows/proj-1111aaaa/run-audit/recover", {
+		method: "POST",
+		headers: { "X-WF-Token": token },
+		body: {},
+	});
+	assert.equal(ok.status, 200, `authenticated recover must succeed: ${ok.body}`);
+	assert.equal(JSON.parse(ok.body).phase, "implemented");
+	// ...with Authorization: Bearer it succeeds too (Origin absent = CLI/curl).
+	const bearer = await httpRequest(port, "/api/workflows/proj-1111aaaa/run-abort/abort", {
+		method: "POST",
+		headers: { Authorization: `Bearer ${token}` },
+		body: {},
+	});
+	assert.equal(bearer.status, 200, `bearer abort must succeed: ${bearer.body}`);
+	// ...and with a browser-sent same-origin Origin.
+	const sameOrigin = await httpRequest(port, "/api/tmux/kill", {
+		method: "POST",
+		headers: { "X-WF-Token": token, Origin: `http://127.0.0.1:${port}` },
+		body: { targets: [] },
+	});
+	assert.equal(sameOrigin.status, 400, "valid auth + same-origin must reach the route (missing targets = 400)");
+	// Foreign Origin still rejected.
+	const foreign = await httpRequest(port, "/api/workflows/proj-1111aaaa/run-audit/recover", {
+		method: "POST",
+		headers: { "X-WF-Token": token, Origin: "http://evil.example.com" },
+		body: {},
+	});
+	assert.equal(foreign.status, 403);
+});
+
+test("Phase 0: remoteMode cookie-only POST is rejected while authenticated GET still works", async (t) => {
+	const base = makeTempDir("wf-web-remote-auth-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+	makeRun(runs, "proj-4444dddd", "run-remote", { phase: "auditing" });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const viewer = createViewerServer({
+		config,
+		host: "100.64.0.9",
+		port: 0,
+		bindHost: "127.0.0.1",
+		remoteMode: true,
+		allowedHosts: ["100.64.0.9"],
+	});
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+	const port = info.port;
+	const token = viewer.token;
+
+	// Bootstrap a cookie, then attempt mutations with ONLY the cookie.
+	const bootstrap = await httpRequest(port, `/?token=${encodeURIComponent(token)}`);
+	assert.equal(bootstrap.status, 302);
+	const cookieValue = String(bootstrap.headers["set-cookie"] ?? "").split(";")[0];
+
+	// Cookie-only POST (no Origin, no header token) -> 403.
+	const cookieOnly = await httpRequest(port, "/api/workflows/proj-4444dddd/run-remote/recover", {
+		method: "POST",
+		headers: { Cookie: cookieValue },
+		body: {},
+	});
+	assert.equal(cookieOnly.status, 403);
+	// Cookie-only POST WITH same-origin Origin -> still 403 (header token required).
+	const cookieOrigin = await httpRequest(port, "/api/workflows/proj-4444dddd/run-remote/recover", {
+		method: "POST",
+		headers: { Cookie: cookieValue, Origin: "http://100.64.0.9" },
+		body: {},
+	});
+	assert.equal(cookieOrigin.status, 403);
+
+	// Cookie-authenticated GET endpoints still work (read access preserved).
+	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Cookie: cookieValue } })).status, 200);
+
+	// Explicit header token + same-origin Origin succeeds.
+	const ok = await httpRequest(port, "/api/workflows/proj-4444dddd/run-remote/recover", {
+		method: "POST",
+		headers: { "X-WF-Token": token, Origin: `http://100.64.0.9:${port}` },
+		body: {},
+	});
+	assert.equal(ok.status, 200, ok.body);
+
+	// Unauthenticated POST -> 401 (remote auth check runs first).
+	assert.equal((await httpRequest(port, "/api/workflows/proj-4444dddd/run-remote/recover", { method: "POST", body: {} })).status, 401);
+
+	// authenticatedUrl always carries the token (localhost AND remote).
+	assert.match(info.authenticatedUrl, /\?token=/);
+});
+
+test("discoverWorkflows includes tmuxSocket: choregos in the snapshot", async (t) => {
+	const base = makeTempDir("wf-web-socket-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const snapshot = await discoverWorkflows({ config, inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] } });
+	assert.equal(snapshot.tmuxSocket, "choregos");
+
+	const custom = defaultConfig();
+	custom.workflow.runsDir = runs;
+	custom.tmux.socket = "custom-sock";
+	const customSnapshot = await discoverWorkflows({ config: custom, inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] } });
+	assert.equal(customSnapshot.tmuxSocket, "custom-sock");
 });

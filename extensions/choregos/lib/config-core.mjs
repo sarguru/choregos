@@ -84,6 +84,8 @@ export function defaultConfig() {
 			sessionPrefix: "cg",
 			orchestratorPrefix: "orch",
 			remainOnExit: false,
+			/** Dedicated tmux socket (Phase 0 isolation): `tmux -L choregos`. */
+			socket: "choregos",
 		},
 		workflow: {
 			runsDir: "~/.pi/agent/workflow-runs",
@@ -116,8 +118,17 @@ function mergeDeep(base, patch) {
 }
 
 const ROLE_NAMES = ["planner", "auditor", "worker", "reviewer", "orchestrator"];
-/** Binary overrides are only ever accepted from the global config, never a project config. */
-const GLOBAL_ONLY_KEYS = ["agyBin", "piBin", "tmuxBin"];
+/**
+ * Keys that are ONLY ever accepted from the global config: binary paths plus
+ * the security-relevant `sandbox` and `workspace` blocks (a project config can
+ * never weaken sandboxing or override workspace isolation).
+ */
+export const GLOBAL_ONLY_KEYS = ["agyBin", "piBin", "tmuxBin", "sandbox", "workspace"];
+const GLOBAL_BIN_KEYS = ["agyBin", "piBin", "tmuxBin"];
+const GLOBAL_OBJECT_KEYS = ["sandbox", "workspace"];
+
+/** Socket name validation, identical to lib/tmux.mjs SOCKET_RE (no cyclic import). */
+const SOCKET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export function mergeConfig(base, patch) {
 	const defaults = defaultConfig();
@@ -164,8 +175,15 @@ export function mergeConfig(base, patch) {
 	if (isPlainObject(patch.tmux)) out.tmux = mergeDeep(out.tmux, patch.tmux);
 	if (isPlainObject(patch.workflow)) out.workflow = mergeDeep(out.workflow, patch.workflow);
 	if (isPlainObject(patch.viewer)) out.viewer = mergeDeep(out.viewer, patch.viewer);
-	for (const key of GLOBAL_ONLY_KEYS) {
+	// Binary overrides: non-empty strings only.
+	for (const key of GLOBAL_BIN_KEYS) {
 		if (typeof patch[key] === "string" && patch[key].trim()) out[key] = patch[key];
+	}
+	// Structured global-only keys (sandbox/workspace): deep-merge plain objects
+	// without mutating base.
+	for (const key of GLOBAL_OBJECT_KEYS) {
+		if (!isPlainObject(patch[key])) continue;
+		out[key] = mergeDeep(isPlainObject(out[key]) ? out[key] : {}, patch[key]);
 	}
 	return out;
 }
@@ -240,6 +258,17 @@ export function validateConfig(config, warnings = []) {
 	if (typeof config.tmux.orchestratorPrefix !== "string" || !config.tmux.orchestratorPrefix.trim()) {
 		config.tmux.orchestratorPrefix = defaults.tmux.orchestratorPrefix;
 	}
+	// Dedicated tmux socket: missing/empty/invalid values revert to "choregos"
+	// (a project or global config must never point choregos at the user's
+	// default tmux server, which would defeat socket isolation).
+	if (typeof config.tmux.socket !== "string" || !SOCKET_RE.test(config.tmux.socket)) {
+		if (config.tmux.socket !== undefined) {
+			warnings.push(
+				`workflow config: tmux.socket must match ${SOCKET_RE} (got ${JSON.stringify(config.tmux.socket)}); using "${defaults.tmux.socket}".`,
+			);
+		}
+		config.tmux.socket = defaults.tmux.socket;
+	}
 
 	config.workflow ??= { ...defaults.workflow };
 	if (config.workflow.defaultMode !== "detached" && config.workflow.defaultMode !== "inline") {
@@ -310,17 +339,31 @@ export async function loadConfig(cwd, projectTrusted = false) {
 		try {
 			const patch = await readJsonIfExists(projectPath);
 			if (patch !== undefined) {
+				// Strip EVERY defined global-only key regardless of value type
+				// (object, boolean, string, null, number) — a trusted project
+				// config can never weaken sandbox/workspace or swap binaries.
 				const ignored = GLOBAL_ONLY_KEYS.filter((k) => isPlainObject(patch) && patch[k] !== undefined);
+				const sanitized = { ...patch };
+				for (const key of ignored) delete sanitized[key];
+				// tmux.socket is global-only too: a trusted project config must
+				// never point choregos at (e.g.) the default personal socket.
+				let socketStripped = false;
+				if (isPlainObject(sanitized.tmux) && sanitized.tmux.socket !== undefined) {
+					sanitized.tmux = { ...sanitized.tmux };
+					delete sanitized.tmux.socket;
+					socketStripped = true;
+				}
 				if (ignored.length) {
 					warnings.push(
-						`Ignored project config binary override(s) [${ignored.join(", ")}] in ${projectPath}; binary paths are only accepted from the global config.`,
+						`Ignored project config global-only override(s) [${ignored.join(", ")}] in ${projectPath}; binary overrides, sandbox, and workspace settings are only accepted from the global config.`,
 					);
-					const sanitized = { ...patch };
-					for (const key of ignored) delete sanitized[key];
-					config = mergeConfig(config, sanitized);
-				} else {
-					config = mergeConfig(config, patch);
 				}
+				if (socketStripped) {
+					warnings.push(
+						`Ignored project config override [tmux.socket] in ${projectPath}; tmux.socket is only accepted from the global config.`,
+					);
+				}
+				config = mergeConfig(config, sanitized);
 				sources.push(projectPath);
 			}
 		} catch (error) {
@@ -332,6 +375,17 @@ export async function loadConfig(cwd, projectTrusted = false) {
 	return { config, sources, warnings };
 }
 
+/**
+ * Serialize the config for worker environments (PI_WORKFLOW_CONFIG_JSON).
+ * The Theatron viewer auth token is REDACTED: worker subagents receive this
+ * JSON verbatim, so the server secret must never be written into run.sh.
+ */
 export function safeJsonConfigForEnv(config) {
-	return JSON.stringify(config);
+	const clone = { ...config };
+	if (isPlainObject(clone.viewer)) {
+		const viewer = { ...clone.viewer };
+		delete viewer.authToken;
+		clone.viewer = viewer;
+	}
+	return JSON.stringify(clone);
 }

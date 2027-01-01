@@ -13,6 +13,7 @@ import {
 	findBinary as findBinaryImpl,
 	safeJsonConfigForEnv as safeJsonConfigForEnvImpl,
 	PROJECT_CONFIG_REL_PATH as PROJECT_CONFIG_REL_PATH_IMPL,
+	GLOBAL_ONLY_KEYS as GLOBAL_ONLY_KEYS_IMPL,
 	globalConfigPath,
 } from "./config-core.mjs";
 
@@ -58,6 +59,8 @@ export interface TmuxConfig {
 	sessionPrefix: string;
 	orchestratorPrefix: string;
 	remainOnExit: boolean;
+	/** Dedicated tmux socket for all choregos sessions (default "choregos"). */
+	socket: string;
 }
 
 export interface ViewerConfig {
@@ -90,6 +93,10 @@ export interface WorkflowConfig {
 	agyBin?: string;
 	piBin?: string;
 	tmuxBin?: string;
+	/** Reserved for Phase 1 kernel sandboxing; global-config-only. */
+	sandbox?: Record<string, unknown>;
+	/** Reserved for Phase 2 workspace isolation; global-config-only. */
+	workspace?: Record<string, unknown>;
 }
 
 export interface LoadedConfig {
@@ -99,6 +106,9 @@ export interface LoadedConfig {
 }
 
 export const PROJECT_CONFIG_REL_PATH = PROJECT_CONFIG_REL_PATH_IMPL as string;
+
+/** Keys only ever accepted from the global config (never project configs). */
+export const GLOBAL_ONLY_KEYS = GLOBAL_ONLY_KEYS_IMPL as string[];
 
 export function defaultConfig(): WorkflowConfig {
 	return defaultConfigImpl() as WorkflowConfig;

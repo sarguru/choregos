@@ -16,4 +16,4 @@ Recovery & management:
 
 Trivial tasks: if the task is genuinely trivial (typo, one-line fix, small doc tweak) and needs no planning/audit overhead, say so and handle it directly instead of starting a full workflow run — but never skip the human approval loop for real implementation work.
 
-All delegated agents run in tmux windows under a per-run session (`cg-<runId>`); the orchestrator itself lives in `orch-<runId>`. The user can watch with `tmux attach -t <session>` or via Theatron (`choregos ui`).
+All delegated agents run in tmux windows under a per-run session (`cg-<runId>`); the orchestrator itself lives in `orch-<runId>`. The user can watch with `tmux -L choregos attach -t <session>` (choregos runs on a dedicated tmux socket) or via Theatron (`choregos ui`).

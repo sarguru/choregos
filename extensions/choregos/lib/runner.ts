@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import type { AgyRole, PiRole, RoleConfig, WorkflowConfig } from "./config.js";
 import { findBinary } from "./config-core.mjs";
-import { killProcessGroup, readTailBytes, resolveTmuxBin, tagTmuxSession } from "./tmux.mjs";
+import { killProcessGroup, readTailBytes, resolveTmuxBin, tagTmuxSession, tmuxRun } from "./tmux.mjs";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const EXTENSION_INDEX_PATH = resolve(THIS_DIR, "..", "index.ts");
@@ -72,6 +72,121 @@ function truncateTail(text: string, max: number): string {
 }
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * Phase 0 security: environment variable prefixes scrubbed from subagent
+ * shells (cloud credentials & CI variables agents never need).
+ */
+export const SCRUB_ENV_PREFIXES: readonly string[] = [
+	"AWS_",
+	"AZURE_",
+	"GCP_",
+	"GCLOUD_",
+	"CLOUDSDK_AUTH_",
+	"TF_VAR_",
+	"OP_SESSION_",
+];
+
+/**
+ * Exact-name environment variables scrubbed from subagent shells. LLM provider
+ * API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY, ...) are deliberately NOT
+ * scrubbed: pi/agy subagents may rely on them.
+ */
+export const SCRUB_ENV_VARS: readonly string[] = [
+	// SSH / GPG agent
+	"SSH_AUTH_SOCK",
+	"SSH_AGENT_PID",
+	"GPG_AGENT_INFO",
+	// GitHub / GitLab / VCS
+	"GITHUB_TOKEN",
+	"GH_TOKEN",
+	"GH_ENTERPRISE_TOKEN",
+	"GITHUB_ENTERPRISE_TOKEN",
+	"GITLAB_TOKEN",
+	"GL_TOKEN",
+	"BITBUCKET_TOKEN",
+	// Cloud / Infra / K8s / Vault
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"ARM_CLIENT_SECRET",
+	"ARM_CLIENT_ID",
+	"ARM_TENANT_ID",
+	"ARM_SUBSCRIPTION_ID",
+	"DIGITALOCEAN_ACCESS_TOKEN",
+	"DO_TOKEN",
+	"FLY_API_TOKEN",
+	"VERCEL_TOKEN",
+	"NETLIFY_AUTH_TOKEN",
+	"HEROKU_API_KEY",
+	"CLOUDFLARE_API_TOKEN",
+	"CLOUDFLARE_API_KEY",
+	"VAULT_TOKEN",
+	"OP_SERVICE_ACCOUNT_TOKEN",
+	"KUBECONFIG",
+	// Package / container registries
+	"NPM_TOKEN",
+	"NODE_AUTH_TOKEN",
+	"PYPI_TOKEN",
+	"TWINE_PASSWORD",
+	"CARGO_REGISTRY_TOKEN",
+	"RUBYGEMS_API_KEY",
+	"DOCKER_PASSWORD",
+	"DOCKER_TOKEN",
+	// SaaS / DB secrets
+	"STRIPE_API_KEY",
+	"STRIPE_SECRET_KEY",
+	"SENTRY_AUTH_TOKEN",
+	"DATADOG_API_KEY",
+	"DD_API_KEY",
+	"DD_APP_KEY",
+	"SLACK_TOKEN",
+	"SLACK_BOT_TOKEN",
+	"SLACK_WEBHOOK_URL",
+	"TWILIO_AUTH_TOKEN",
+	"SENDGRID_API_KEY",
+	"DATABASE_URL",
+	"POSTGRES_PASSWORD",
+	"PGPASSWORD",
+	"MYSQL_PWD",
+	"REDIS_PASSWORD",
+];
+
+/** tmux client-binding vars stripped from non-tmux direct spawns. */
+export const TMUX_ENV_VARS: readonly string[] = ["TMUX", "TMUX_PANE", "TMUX_PLUGIN_MANAGER_PATH"];
+
+/**
+ * bash script (macOS /bin/bash 3.2-compatible) that unsets sensitive env vars
+ * inherited from the tmux server global environment or the parent process.
+ * TMUX is NOT unset: inside a choregos tmux pane $TMUX points at the dedicated
+ * socket, and unsetting it would make a nested plain `tmux` fall back to the
+ * user's personal default socket.
+ */
+export function buildEnvScrubScript(): string {
+	return [
+		"# Scrub sensitive environment variables inherited from shell/tmux server",
+		`unset ${SCRUB_ENV_VARS.join(" ")}`,
+		`for _v in ${SCRUB_ENV_PREFIXES.map((p) => `"\${!${p}@}"`).join(" ")}; do`,
+		'  [ -n "$_v" ] && unset "$_v"',
+		"done",
+		"unset _v",
+	].join("\n");
+}
+
+/**
+ * Shallow copy of `env` without scrubbed secret keys (optionally also without
+ * tmux client-binding vars, preserving TMUX_TMPDIR). Used for the non-tmux
+ * direct-spawn defense-in-depth path.
+ */
+export function scrubEnvObject(env: NodeJS.ProcessEnv, opts?: { stripTmux?: boolean }): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (value === undefined) continue;
+		if (SCRUB_ENV_VARS.includes(key)) continue;
+		if (SCRUB_ENV_PREFIXES.some((p) => key.startsWith(p))) continue;
+		if (opts?.stripTmux && TMUX_ENV_VARS.includes(key)) continue;
+		out[key] = value;
+	}
+	return out;
+}
 
 function parsePiOutput(raw: string): {
 	text: string;
@@ -294,21 +409,20 @@ function launchInTmux(
 	windowName: string,
 	sessionName: string,
 ): { launched: boolean; windowId?: string; paneId?: string; error?: string } {
-	let tmux: string;
 	try {
-		tmux = resolveTmuxBin(opts.config);
+		resolveTmuxBin(opts.config); // throws clearly when tmux is unavailable
 	} catch (error) {
 		return { launched: false, error: error instanceof Error ? error.message : String(error) };
 	}
 	const shellCmd = `bash ${shQuote(runScript)}`;
 	let create: { status: number | null; stdout: string; stderr: string; error?: Error };
-	const has = spawnSync(tmux, ["has-session", "-t", `=${sessionName}`], { encoding: "utf8" });
+	const has = tmuxRun(opts.config, ["has-session", "-t", `=${sessionName}`]);
 	if (has.status !== 0) {
-		create = spawnSync(tmux, ["new-session", "-d", "-s", sessionName, "-n", windowName, "-c", opts.cwd, "-P", "-F", "#{window_id}\t#{pane_id}", shellCmd], { encoding: "utf8" });
-		if (create.status !== 0) return { launched: false, error: create.stderr || create.error?.message || "tmux new-session failed" };
+		create = tmuxRun(opts.config, ["new-session", "-d", "-s", sessionName, "-n", windowName, "-c", opts.cwd, "-P", "-F", "#{window_id}\t#{pane_id}", shellCmd]);
+		if (create.status !== 0) return { launched: false, error: create.stderr || (create.error as Error | undefined)?.message || "tmux new-session failed" };
 	} else {
-		create = spawnSync(tmux, ["new-window", "-d", "-t", `=${sessionName}`, "-n", windowName, "-c", opts.cwd, "-P", "-F", "#{window_id}\t#{pane_id}", shellCmd], { encoding: "utf8" });
-		if (create.status !== 0) return { launched: false, error: create.stderr || create.error?.message || "tmux new-window failed" };
+		create = tmuxRun(opts.config, ["new-window", "-d", "-t", `=${sessionName}`, "-n", windowName, "-c", opts.cwd, "-P", "-F", "#{window_id}\t#{pane_id}", shellCmd]);
+		if (create.status !== 0) return { launched: false, error: create.stderr || (create.error as Error | undefined)?.message || "tmux new-window failed" };
 	}
 	const [windowId, paneId] = (create.stdout || "").trim().split("\t");
 	// Tag the run session so external tools (web viewer) can link it to its run.
@@ -318,19 +432,13 @@ function launchInTmux(
 		"@wf_run_dir": opts.runDir,
 	});
 	if (opts.config.tmux.remainOnExit) {
-		spawnSync(tmux, ["set-option", "-w", "-t", windowId || `${sessionName}:${windowName}`, "remain-on-exit", "on"], { encoding: "utf8" });
+		tmuxRun(opts.config, ["set-option", "-w", "-t", windowId || `${sessionName}:${windowName}`, "remain-on-exit", "on"]);
 	}
 	return { launched: true, windowId: windowId || undefined, paneId: paneId || undefined };
 }
 
 function killTmuxWindow(config: WorkflowConfig, target: string): void {
-	let tmux: string;
-	try {
-		tmux = resolveTmuxBin(config);
-	} catch {
-		return;
-	}
-	spawnSync(tmux, ["kill-window", "-t", target], { encoding: "utf8" });
+	tmuxRun(config, ["kill-window", "-t", target]);
 }
 
 function dedupedPathEntries(): string[] {
@@ -403,6 +511,7 @@ export async function runStep(opts: StepOptions): Promise<StepResult> {
 	const script = `#!/bin/bash
 # Automated workflow step: ${opts.stepId} (${opts.roleName})
 cd ${shQuote(opts.cwd)} || exit 1
+${buildEnvScrubScript()}
 export PATH=${shQuote(pathEntries.join(":"))}
 ${envExports.join("\n")}
 echo $$ > ${shQuote(pidPath)}
@@ -464,7 +573,9 @@ exit $code
 		}
 	}
 	if (!useTmux && !spawnError) {
-		const env = { ...process.env, ...(opts.env ?? {}) };
+		// Defense in depth: scrub inherited secrets even when run.sh is executed
+		// directly (no tmux); TMUX client vars never leak into a direct child.
+		const env = { ...scrubEnvObject(process.env, { stripTmux: true }), ...(opts.env ?? {}) };
 		const PATH = pathEntries.join(":");
 		child = spawn("bash", [runScriptPath], {
 			cwd: opts.cwd,
@@ -577,18 +688,10 @@ exit $code
 		}
 		if (useTmux && tmuxWindowId && !timedOut && !aborted && now - lastTmuxCheckAt >= 1000) {
 			lastTmuxCheckAt = now;
-			let tmux: string | undefined;
 			try {
-				tmux = resolveTmuxBin(opts.config);
-			} catch {
-				tmux = undefined;
-			}
-			if (tmux) {
 				// Track the unique window id and detect dead panes explicitly
 				// (remain-on-exit leaves windows alive with pane_dead=1).
-				const list = spawnSync(tmux, ["list-panes", "-t", tmuxWindowId, "-F", "#{pane_id}\t#{pane_dead}"], {
-					encoding: "utf8",
-				});
+				const list = tmuxRun(opts.config, ["list-panes", "-t", tmuxWindowId, "-F", "#{pane_id}\t#{pane_dead}"]);
 				const paneLines = (list.stdout ?? "").split("\n").filter((l) => l.trim());
 				if (list.status !== 0 || paneLines.length === 0) {
 					// Window vanished: wait briefly for exit.code (normal completion race).
@@ -610,6 +713,8 @@ exit $code
 					spawnError = "tmux pane died before the runner recorded an exit code";
 					break;
 				}
+			} catch {
+				/* tmux unavailable: rely on exit.code / deadline */
 			}
 		}
 		if (opts.onUpdate && now - lastUpdateAt >= 1200) {
@@ -746,11 +851,5 @@ exit $code
 }
 
 export async function killTmuxSession(config: WorkflowConfig, sessionName: string): Promise<void> {
-	let tmux: string;
-	try {
-		tmux = resolveTmuxBin(config);
-	} catch {
-		return;
-	}
-	spawnSync(tmux, ["kill-session", "-t", `=${sessionName}`], { encoding: "utf8" });
+	tmuxRun(config, ["kill-session", "-t", `=${sessionName}`]);
 }

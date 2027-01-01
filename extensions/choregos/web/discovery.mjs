@@ -10,7 +10,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, relative, resolve, sep } from "node:path";
 import { defaultConfig } from "../lib/config-core.mjs";
 import { isProcessAlive, isSafeRunId } from "../lib/state-core.mjs";
-import { listTmuxInventory, readTailBytes } from "../lib/tmux.mjs";
+import { listTmuxInventory, readTailBytes, resolveTmuxSocket } from "../lib/tmux.mjs";
 
 const ACTIVE_PHASES = new Set(["planning", "implementing", "auditing"]);
 const TERMINAL_PHASES = new Set(["done", "aborted"]);
@@ -178,7 +178,7 @@ export async function discoverWorkflows(opts = {}) {
 		}));
 
 	runs.sort(compareUrgency);
-	return { generatedAt: new Date(now).toISOString(), runsDir: root, tmuxAvailable: Boolean(inventory.available), runs, unlinkedSessions };
+	return { generatedAt: new Date(now).toISOString(), runsDir: root, tmuxSocket: resolveTmuxSocket(config), tmuxAvailable: Boolean(inventory.available), runs, unlinkedSessions };
 }
 
 async function classifyRun({ config, projectKey, runDir, state, inventory, stallThresholdMs, now }) {

@@ -19,6 +19,7 @@ import {
 	testConfig,
 	waitFor,
 	writeCrashingFakePi,
+	writeFakePi,
 	writeSleepingFakePi,
 	findJitiHref,
 	workerOwnSession,
@@ -85,7 +86,8 @@ await new Promise(() => {}); // stay alive so the test can SIGKILL us
 	const runId = result.state.runId;
 	assert.equal(result.state.orchestrator.tmuxSession, `orch-${runId}`);
 	assert.ok(result.state.orchestrator.pid > 0, "orchestrator pid must be populated");
-	assert.match(result.attachCommand ?? "", new RegExp(`tmux attach -t orch-${runId}`));
+	// Phase 0: attach commands target the dedicated choregos tmux socket.
+	assert.match(result.attachCommand ?? "", new RegExp(`tmux -L choregos attach -t orch-${runId}`));
 
 	// tmux session tagged correctly (-F is format; -f would be a filter).
 	const sess = tmuxEnv.tmux(["list-sessions", "-F", "#{session_name}\t#{@wf_role}\t#{@wf_run_id}"]);
@@ -136,6 +138,7 @@ test("crashed orchestrator is detected as stuck and resumable (respawn + fresh)"
 	const spawned = await orch.spawnDetachedOrchestrator({ config, cwd: projectDir, runDir, state });
 	assert.equal(spawned.ok, true);
 	const orchSession = spawned.orchestratorSession;
+	assert.match(spawned.attachCommand ?? "", /^tmux -L choregos attach -t /, `attachCommand must use the dedicated socket: ${spawned.attachCommand}`);
 
 	// Wait for the pane to die (remain-on-exit keeps the window with pane_dead=1).
 	const died = await waitFor(
@@ -372,6 +375,75 @@ test("recycled tmux window IDs never collide with unrelated personal sessions", 
 	assert.equal(tmuxEnv.tmux(["has-session", "-t", "=personal-dev"]).status, 0, "personal session must survive recovery");
 	const wins = tmuxEnv.tmux(["list-windows", "-t", "=personal-dev", "-F", "#{window_id}"]);
 	assert.ok(wins.stdout.includes(personalWin), `personal window ${personalWin} must survive recovery`);
+
+	cleanupDir(projectDir);
+	cleanupDir(runsBase);
+});
+
+test("Phase 0: dedicated tmux socket isolates choregos sessions from the personal default socket", async (t) => {
+	const tmuxEnv = isolatedTmuxEnv();
+	t.after(() => tmuxEnv.killServer());
+
+	const projectDir = makeTempDir("wf-proj-");
+	const runsBase = makeTempDir("wf-runs-");
+	const envLog = join(projectDir, "orch-env.log");
+	const sleepingPi = writeSleepingFakePi(projectDir, envLog);
+	const config = await testConfig({ runsDir: join(runsBase, "runs"), piBin: sleepingPi });
+	config.workflow.runsDir = join(runsBase, "runs");
+
+	// (1) A PERSONAL session on the `default` socket in the SAME TMUX_TMPDIR.
+	const personal = tmuxEnv.tmuxOnSocket("default", ["new-session", "-d", "-s", "personal-dev", "sleep 300"]);
+	assert.equal(personal.status, 0, personal.stderr);
+
+	// (2) Spawn a detached orchestrator + workflow step via production code.
+	const stateMod = await loadTs("lib/state.ts");
+	const orch = await import("../lib/orchestrator.mjs");
+	const tmuxMod = await import("../lib/tmux.mjs");
+	const { runDir, state } = await stateMod.createRun(projectDir, config, "socket isolation", "sock-iso-1");
+	const spawned = await orch.spawnDetachedOrchestrator({ config, cwd: projectDir, runDir, state });
+	assert.equal(spawned.ok, true);
+	assert.match(spawned.attachCommand ?? "", /tmux -L choregos attach -t orch-sock-iso-1/);
+
+	// A workflow subagent step launched via production runStep lands on -L choregos.
+	// (Quick-exiting fake pi: the step must not block this test.)
+	const { runStep, } = await loadTs("lib/runner.ts");
+	const quickPi = writeFakePi(projectDir, `echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'\n`);
+	config.piBin = quickPi;
+	// Keep the run session alive after the pane exits so the inventory check
+	// below can see it (default tmux destroys a session when its last pane dies).
+	config.tmux.remainOnExit = true;
+	const stepResult = await runStep({
+		roleName: "planner",
+		role: { kind: "pi", model: "m", timeoutMinutes: 1 },
+		config,
+		runDir,
+		stepDir: join(runDir, "workers", "cycle-1", "steps", "plan-v1"),
+		stepId: "plan-v1",
+		cwd: projectDir,
+		prompt: "test prompt",
+		tmuxSession: state.tmuxSession, // cg-sock-iso-1
+		windowName: "plan-v1",
+	});
+	assert.equal(stepResult.ok, true, stepResult.error);
+
+	// (3) Production inventory + the choregos server only see workflow sessions.
+	const inventory = tmuxMod.listTmuxInventory(config);
+	assert.equal(inventory.available, true);
+	const names = inventory.sessions.map((s) => s.name);
+	assert.ok(names.includes("orch-sock-iso-1"), `choregos sessions expected: ${names.join(",")}`);
+	assert.ok(names.includes(state.tmuxSession ?? ""), `run session expected: ${names.join(",")}`);
+	assert.ok(!names.includes("personal-dev"), "the personal default-socket session must NEVER appear in the choregos inventory");
+
+	// The raw choregos server agrees.
+	const listSockets = tmuxEnv.tmux(["list-sessions", "-F", "#{session_name}"]);
+	assert.ok(!listSockets.stdout.includes("personal-dev"), "choregos server must not list personal sessions");
+
+	// (4) Killing the choregos server leaves personal-dev on `default` alive.
+	const killed = tmuxEnv.tmux(["kill-server"]);
+	assert.equal(killed.status, 0);
+	const personalAlive = tmuxEnv.tmuxOnSocket("default", ["has-session", "-t", "=personal-dev"]);
+	assert.equal(personalAlive.status, 0, "personal-dev on the default socket must survive killing the choregos server");
+	tmuxEnv.tmuxOnSocket("default", ["kill-server"]);
 
 	cleanupDir(projectDir);
 	cleanupDir(runsBase);

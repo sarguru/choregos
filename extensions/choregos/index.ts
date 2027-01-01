@@ -24,7 +24,7 @@ import { readdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { loadConfig, type WorkflowConfig } from "./lib/config.js";
-import { resolveTmuxBin } from "./lib/tmux.mjs";
+import { formatTmuxAttach, tmuxRun } from "./lib/tmux.mjs";
 import {
 	abortWorkflow,
 	approvePlan,
@@ -221,14 +221,12 @@ function registerOrchestratorRole(pi: ExtensionAPI): void {
 				let paneId = state.orchestrator?.tmuxPaneId;
 				const orchSession = state.orchestrator?.tmuxSession;
 				if (orchSession) {
-					// Resolve tmux via config/PATH (never a hardcoded binary).
-					const { config: orchConfig } = await loadConfig(ctx.cwd, false);
-					const tmux = resolveTmuxBin(orchConfig);
 					// Prefer THIS process's own pane (%M from TMUX_PANE): after a
 					// resume the orch session may hold multiple windows, and listing
 					// the session's ACTIVE window would record wrong window/pane IDs.
+					const { config: orchConfig } = await loadConfig(ctx.cwd, false);
 					const ownPane = /^%\d+$/.test(process.env.TMUX_PANE ?? "") ? process.env.TMUX_PANE : undefined;
-					const res = spawnSync(tmux, ["list-panes", "-t", ownPane ?? `=${orchSession}`, "-F", "#{window_id}\t#{pane_id}"], { encoding: "utf8" });
+					const res = tmuxRun(orchConfig, ["list-panes", "-t", ownPane ?? `=${orchSession}`, "-F", "#{window_id}\t#{pane_id}"]);
 					if (res.status === 0) {
 						const lines = (res.stdout ?? "").split("\n").filter((l) => l.trim());
 						const line = ownPane ? lines.find((l) => l.split("\t")[1] === ownPane) : lines[0];
@@ -356,7 +354,7 @@ The orchestrator is running in its own tmux session, independent of this launche
 You can close this launcher session now.`;
 				return { content: [{ type: "text", text }], details };
 			}
-			const text = `${warnText}Workflow run **${result.state?.runId}** started. Planner produced plan v${result.state?.planRevision} (${config.roles.planner.model}).${result.tmuxSession ? `\nWatch agents live: \`tmux attach -t ${result.tmuxSession}\` (detach: Ctrl-b d)` : ""}
+			const text = `${warnText}Workflow run **${result.state?.runId}** started. Planner produced plan v${result.state?.planRevision} (${config.roles.planner.model}).${result.tmuxSession ? `\nWatch agents live: \`${formatTmuxAttach(config, result.tmuxSession)}\` (detach: Ctrl-b d)` : ""}
 Artifacts: ${result.runDir}
 
 ---
@@ -551,7 +549,7 @@ ${result.nextHint ?? ""}`,
 			}
 			const reviewsText = formatReviewList(result.reviews ?? []);
 			const text = `Worker cycle ${result.workerCycle} finished (run ${result.state?.runId})${result.fallbackReview ? " — worker did not request review itself, so a fallback fresh-context review was run." : ""}.
-tmux session: ${result.state?.tmuxSession} (attach: tmux attach -t ${result.state?.tmuxSession})
+tmux session: ${result.state?.tmuxSession} (attach: ${formatTmuxAttach(config, result.state?.tmuxSession ?? "")})
 Changed files: ${result.filesChanged?.length ? result.filesChanged.join(", ") : "(none detected)"}
 Diff: ${result.diffPath}
 
@@ -820,7 +818,9 @@ ${nextStep}`;
 			}
 			// open (default): start a detached background viewer if not already running.
 			if (status.running) {
-				const url = status.remoteMode && status.token ? `${status.url}/?token=${encodeURIComponent(status.token)}` : status.url;
+				// The ?token= cookie bootstrap works in BOTH localhost and remote
+				// mode: always open the authenticated URL when a token is known.
+				const url = status.token ? `${status.url}/?token=${encodeURIComponent(status.token)}` : status.url;
 				openBrowserUrl(url);
 				ctx.ui.notify(`Theatron already running at ${status.url}. Opened in browser.`, "info");
 				return;

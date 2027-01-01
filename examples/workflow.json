@@ -70,7 +70,8 @@
     "enabled": true,
     "sessionPrefix": "cg",
     "orchestratorPrefix": "orch",
-    "remainOnExit": false
+    "remainOnExit": false,
+    "socket": "choregos"
   },
   "workflow": {
     "runsDir": "~/.pi/agent/workflow-runs",
