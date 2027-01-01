@@ -1169,3 +1169,379 @@ test("choregos ls prints the worktree branch line for isolated runs", async () =
 	const inplaceLines = cli.formatRunDetails({ runId: "run-ls4", workspace: { isolated: false, reason: "not_a_git_repo" } }, config);
 	assert.match(inplaceLines.join("\n"), /workspace: in-place \(not_a_git_repo\)/);
 });
+
+// ---------------------------------------------------------------------------
+// Error sanitization tests: CodeQL js/stack-trace-exposure fix
+// ---------------------------------------------------------------------------
+
+/** Create a fake tmux binary that writes a sentinel path to stderr and exits 1. */
+function makeFailingTmuxBin(dir) {
+	const binPath = join(dir, "fake-tmux-fail");
+	writeFileSync(
+		binPath,
+		`#!/bin/bash\necho "error connecting to /private/tmp/secret-tmux-sock-42/choregos (No such file or directory)" >&2\nexit 1\n`,
+		"utf8",
+	);
+	spawnSync("chmod", ["+x", binPath]);
+	return binPath;
+}
+
+/** Spy on console.error and return the spy function plus a restore function. */
+function spyConsoleError() {
+	const original = console.error;
+	const calls = [];
+	console.error = (...args) => {
+		calls.push(args);
+	};
+	return {
+		calls,
+		restore: () => {
+			console.error = original;
+		},
+	};
+}
+
+/** Check that a string contains none of the forbidden patterns. */
+function assertNoLeaks(body, forbidden) {
+	for (const pattern of forbidden) {
+		assert.ok(
+			!body.includes(pattern),
+			`response body must not contain "${pattern}", got: ${body}`,
+		);
+	}
+}
+
+test("GET /api/tmux/pane sanitizes capturePane errors and logs server-side", async (t) => {
+	const base = makeTempDir("wf-err-sanitize-pane-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const fakeTmux = makeFailingTmuxBin(base);
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	config.tmuxBin = fakeTmux;
+
+	const spy = spyConsoleError();
+	t.after(spy.restore);
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	const res = await httpRequest(info.port, "/api/tmux/pane?target=cg-run-err");
+	assert.equal(res.status, 404);
+	assert.equal(res.body, "Pane not found");
+	assertNoLeaks(res.body, ["secret-tmux-sock-42", "error connecting", "at "]);
+
+	// Security headers preserved.
+	assert.equal(res.headers["x-content-type-options"], "nosniff");
+	assert.equal(res.headers["x-frame-options"], "DENY");
+	assert.equal(res.headers["cache-control"], "no-store");
+
+	// Server-side logging occurred with the full error.
+	assert.ok(spy.calls.length > 0, "console.error must be called");
+	const logEntries = spy.calls.map((args) => args.join(" "));
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: tmux pane capture failed:") && entry.includes("secret-tmux-sock-42")),
+		`expected log with sentinel path, got: ${logEntries.join(" | ")}`,
+	);
+});
+
+test("POST /api/tmux/send sanitizes tmux stderr and validation errors and logs server-side", async (t) => {
+	const base = makeTempDir("wf-err-sanitize-send-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const fakeTmux = makeFailingTmuxBin(base);
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	config.tmuxBin = fakeTmux;
+
+	const spy = spyConsoleError();
+	t.after(spy.restore);
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	// (1) Fake tmux stderr failure.
+	const res1 = await httpRequest(info.port, "/api/tmux/send", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { target: "cg-run-err", text: "hello" },
+	});
+	assert.equal(res1.status, 400);
+	assert.equal(res1.body, "Bad request");
+	assertNoLeaks(res1.body, ["secret-tmux-sock-42", "send-keys"]);
+
+	// (2) Unsupported special key.
+	const res2 = await httpRequest(info.port, "/api/tmux/send", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { target: "cg-run-err", key: "SENTINEL_BAD_KEY" },
+	});
+	assert.equal(res2.status, 400);
+	assert.equal(res2.body, "Bad request");
+	assertNoLeaks(res2.body, ["SENTINEL_BAD_KEY", "unsupported special key", "send-keys"]);
+
+	// Both errors logged server-side.
+	const logEntries = spy.calls.map((args) => args.join(" "));
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: tmux send failed:") && entry.includes("secret-tmux-sock-42")),
+		`expected log with sentinel path, got: ${logEntries.join(" | ")}`,
+	);
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: tmux send failed:") && entry.includes("SENTINEL_BAD_KEY")),
+		`expected log with bad key, got: ${logEntries.join(" | ")}`,
+	);
+});
+
+test("POST /api/tmux/open sanitizes thrown errors, logs server-side, and preserves 409 conflict JSON", async (t) => {
+	const base = makeTempDir("wf-err-sanitize-open-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const fakeTmux = makeFailingTmuxBin(base);
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	config.tmuxBin = fakeTmux;
+
+	const spy = spyConsoleError();
+	t.after(spy.restore);
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	// (1) Invalid session format (throws before spawning osascript/open).
+	const res1 = await httpRequest(info.port, "/api/tmux/open", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { session: "=cg-run-err" },
+	});
+	assert.equal(res1.status, 400);
+	assert.equal(res1.body, "Bad request");
+	assertNoLeaks(res1.body, ["=cg-run-err", "invalid tmux session"]);
+
+	// (2) Invalid window format.
+	const res2 = await httpRequest(info.port, "/api/tmux/open", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { session: "cg-run-err", window: 12345 },
+	});
+	assert.equal(res2.status, 400);
+	assert.equal(res2.body, "Bad request");
+	assertNoLeaks(res2.body, ["12345", "invalid tmux window"]);
+
+	// (3) switch-client mode with no attached clients (returns 409, not 500).
+	const res3 = await httpRequest(info.port, "/api/tmux/open", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { session: "cg-run-err", mode: "switch-client" },
+	});
+	assert.equal(res3.status, 409);
+	const body3 = JSON.parse(res3.body);
+	assert.match(body3.error, /No attached tmux client to switch/);
+
+	// Errors from (1) and (2) logged server-side.
+	const logEntries = spy.calls.map((args) => args.join(" "));
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: tmux open failed:") && entry.includes("invalid tmux session")),
+		`expected log with invalid session error, got: ${logEntries.join(" | ")}`,
+	);
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: tmux open failed:") && entry.includes("invalid tmux window")),
+		`expected log with invalid window error, got: ${logEntries.join(" | ")}`,
+	);
+});
+
+test("Top-level 500 handler returns generic message, logs full error, and keeps server alive", async (t) => {
+	const base = makeTempDir("wf-err-sanitize-500-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	// Create a run with corrupt state.json.
+	const corruptRunDir = join(runs, "proj-5000eeee", "run-corrupt");
+	mkdirSync(corruptRunDir, { recursive: true });
+	writeFileSync(join(corruptRunDir, "state.json"), "{corrupt-sentinel-payload", "utf8");
+
+	const fakeTmux = makeFailingTmuxBin(base);
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	config.tmuxBin = fakeTmux;
+
+	const spy = spyConsoleError();
+	t.after(spy.restore);
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	// (1) Corrupt state.json triggers SyntaxError in loadState.
+	const res1 = await httpRequest(info.port, "/api/workflows/proj-5000eeee/run-corrupt/recover", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: {},
+	});
+	assert.equal(res1.status, 500);
+	assert.equal(res1.body, "Internal server error");
+	assertNoLeaks(res1.body, ["SyntaxError", "corrupt-sentinel-payload", base]);
+
+	// (2) null JSON body triggers TypeError on body.target.
+	const res2 = await httpRequest(info.port, "/api/tmux/send", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: "null",
+	});
+	assert.equal(res2.status, 500);
+	assert.equal(res2.body, "Internal server error");
+	assertNoLeaks(res2.body, ["TypeError", "Cannot read properties"]);
+
+	// (3) Malformed JSON body triggers parseBody rejection.
+	const res3 = await httpRequest(info.port, "/api/tmux/kill", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: "{not-valid-json",
+	});
+	assert.equal(res3.status, 500);
+	assert.equal(res3.body, "Internal server error");
+	assertNoLeaks(res3.body, ["invalid JSON body"]);
+
+	// All three errors logged server-side.
+	const logEntries = spy.calls.map((args) => args.join(" "));
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: request failed:") && entry.includes("recover")),
+		`expected log for recover route, got: ${logEntries.join(" | ")}`,
+	);
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: request failed:") && entry.includes("send")),
+		`expected log for send route, got: ${logEntries.join(" | ")}`,
+	);
+	assert.ok(
+		logEntries.some((entry) => entry.includes("viewer: request failed:") && entry.includes("kill")),
+		`expected log for kill route, got: ${logEntries.join(" | ")}`,
+	);
+
+	// Server remains healthy.
+	const health = await httpRequest(info.port, "/api/health");
+	assert.equal(health.status, 200);
+});
+
+test("guardTmuxTarget sanitizes parseTmuxTarget errors across all callers while preserving scope errors", async (t) => {
+	const base = makeTempDir("wf-err-sanitize-guard-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const fakeTmux = makeFailingTmuxBin(base);
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	config.tmuxBin = fakeTmux;
+
+	const spy = spyConsoleError();
+	t.after(spy.restore);
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	// (1) Invalid session with sentinel string.
+	const res1 = await httpRequest(info.port, "/api/tmux/pane?target=bad%20session%20SENTINEL_SESS");
+	assert.equal(res1.status, 403);
+	assert.equal(res1.body, "Forbidden: invalid tmux target");
+	assertNoLeaks(res1.body, ["SENTINEL_SESS", "bad session"]);
+
+	// (2) Empty target.
+	const res2 = await httpRequest(info.port, "/api/tmux/pane");
+	assert.equal(res2.status, 403);
+	assert.equal(res2.body, "Forbidden: invalid tmux target");
+	assertNoLeaks(res2.body, ["invalid tmux target: empty"]);
+
+	// (3) Invalid window with sentinel string.
+	const res3 = await httpRequest(info.port, "/api/tmux/send", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { target: "cg-run-err:bad/window/SENTINEL_WIN", text: "hi" },
+	});
+	assert.equal(res3.status, 403);
+	assert.equal(res3.body, "Forbidden: invalid tmux target");
+	assertNoLeaks(res3.body, ["SENTINEL_WIN", "bad window"]);
+
+	// (4) Invalid session in open endpoint.
+	const res4 = await httpRequest(info.port, "/api/tmux/open", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { session: "bad session SENTINEL_OPEN" },
+	});
+	assert.equal(res4.status, 403);
+	assert.equal(res4.body, "Forbidden: invalid tmux target");
+	assertNoLeaks(res4.body, ["SENTINEL_OPEN", "bad session"]);
+
+	// (5) Regression: valid non-workflow session still returns 403 with scope error.
+	const res5 = await httpRequest(info.port, "/api/tmux/pane?target=personal-dev:0");
+	assert.equal(res5.status, 403);
+	assert.equal(res5.body, "Forbidden: session is not workflow-managed");
+
+	// All parse errors logged server-side.
+	const logEntries = spy.calls.map((args) => args.join(" "));
+	assert.ok(
+		logEntries.filter((entry) => entry.includes("viewer: invalid tmux target:")).length >= 4,
+		`expected at least 4 guard logs, got: ${logEntries.join(" | ")}`,
+	);
+});
+
+test("Remote mode (Tailscale-simulated) also returns sanitized errors without leaking internals", async (t) => {
+	const base = makeTempDir("wf-err-sanitize-remote-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const fakeTmux = makeFailingTmuxBin(base);
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	config.tmuxBin = fakeTmux;
+
+	const spy = spyConsoleError();
+	t.after(spy.restore);
+
+	const viewer = createViewerServer({
+		config,
+		host: "100.64.0.9",
+		port: 0,
+		bindHost: "127.0.0.1",
+		remoteMode: true,
+		allowedHosts: ["100.64.0.9"],
+	});
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	// (1) capturePane error sanitized.
+	const res1 = await httpRequest(info.port, "/api/tmux/pane?target=cg-run-err", {
+		headers: { "X-WF-Token": viewer.token },
+	});
+	assert.equal(res1.status, 404);
+	assert.equal(res1.body, "Pane not found");
+	assertNoLeaks(res1.body, ["secret-tmux-sock-42"]);
+
+	// (2) parseTmuxTarget error sanitized.
+	const res2 = await httpRequest(info.port, "/api/tmux/pane?target=bad%20SENTINEL", {
+		headers: { "X-WF-Token": viewer.token },
+	});
+	assert.equal(res2.status, 403);
+	assert.equal(res2.body, "Forbidden: invalid tmux target");
+	assertNoLeaks(res2.body, ["SENTINEL", "bad"]);
+
+	// (3) Top-level 500 error sanitized.
+	const res3 = await httpRequest(info.port, "/api/tmux/send", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: "null",
+	});
+	assert.equal(res3.status, 500);
+	assert.equal(res3.body, "Internal server error");
+	assertNoLeaks(res3.body, ["TypeError", "Cannot read properties"]);
+});
