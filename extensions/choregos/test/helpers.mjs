@@ -64,17 +64,23 @@ export function cleanupDir(dir) {
 }
 
 // Safety net: when the test process exits, kill any isolated tmux servers still
-// running on tracked sockets and remove every temp dir a test forgot to clean up.
+// running on tracked sockets (EVERY socket in <dir>/tmux-<uid>/, e.g. both
+// "choregos" and "default") and remove every temp dir a test forgot to clean up.
 process.on("exit", () => {
 	const uid = typeof process.getuid === "function" ? process.getuid() : 0;
 	for (const dir of [...TRACKED_DIRS]) {
 		try {
 			if (/^wf-tmux-/.test(basename(dir))) {
-				spawnSync("tmux", ["-S", join(dir, `tmux-${uid}`, "default"), "kill-server"], {
-					env: stripTmuxVars(process.env),
-					encoding: "utf8",
-					timeout: 5000,
-				});
+				const sockRoot = join(dir, `tmux-${uid}`);
+				if (existsSync(sockRoot)) {
+					for (const sock of readdirSync(sockRoot)) {
+						spawnSync("tmux", ["-S", join(sockRoot, sock), "kill-server"], {
+							env: stripTmuxVars(process.env),
+							encoding: "utf8",
+							timeout: 5000,
+						});
+					}
+				}
 			}
 		} catch {
 			/* best-effort */
@@ -146,15 +152,22 @@ export function assertWorkerSessionIntact(sessionName) {
  * the user's real one. Also points THIS process at the same isolated server,
  * because production code spawns tmux with inherited process.env.
  *
+ * Phase 0: production code targets the DEDICATED socket `tmux -L choregos`,
+ * which resolves (via TMUX_TMPDIR) to <dir>/tmux-<uid>/choregos. The helper
+ * `tmux(args)` targets that SAME socket via explicit -S; `tmuxOnSocket(name,
+ * args)` can target any other socket in the same TMUX_TMPDIR (e.g. "default",
+ * simulating the user's personal tmux server) to prove cross-socket isolation.
+ *
  * Safety layers (cycles 2+3 died by killing the REAL server):
  * - TMUX/TMUX_PANE are stripped everywhere (they would force the parent server).
- * - TMUX_TMPDIR=<temp dir> isolates the default socket to $dir/tmux-<uid>/default.
- * - `tmuxEnv.tmux(args)` passes an explicit `-S <dir>/tmux-<uid>/default` socket,
- *   the exact path production tmux calls resolve to via TMUX_TMPDIR — so test
- *   commands and production code share ONE isolated server, deterministically.
+ * - TMUX_TMPDIR=<temp dir> isolates every socket to $dir/tmux-<uid>/<name>.
+ * - `tmuxEnv.tmux(args)` passes an explicit `-S <dir>/tmux-<uid>/choregos`.
  * - `killServer()` refuses to run unless the dir is a verified temp dir and
- *   TMUX_TMPDIR points at it, and always passes `-S`.
+ *   TMUX_TMPDIR points at it, and kills EVERY socket in <dir>/tmux-<uid>/ via
+ *   explicit -S paths.
  */
+export const ISOLATED_TMUX_SOCKET = "choregos";
+
 export function isolatedTmuxEnv(baseEnv = process.env) {
 	const dir = makeTempDir("wf-tmux-");
 	const uid = typeof process.getuid === "function" ? process.getuid() : 0;
@@ -163,7 +176,7 @@ export function isolatedTmuxEnv(baseEnv = process.env) {
 	// tmux refuses to use socket directories with unsafe permissions (umask would
 	// leave this 0755); force 0700 exactly like tmux's own socket dir.
 	chmodSync(sockDir, 0o700);
-	const sock = join(sockDir, "default");
+	const sock = join(sockDir, ISOLATED_TMUX_SOCKET);
 	const env = { ...stripTmuxVars(baseEnv), TMUX_TMPDIR: dir };
 	// Point the current process at the same private server so production code
 	// (which inherits process.env) targets the isolated socket too.
@@ -173,15 +186,21 @@ export function isolatedTmuxEnv(baseEnv = process.env) {
 	process.env.TMUX_TMPDIR = dir;
 	return {
 		dir,
+		sockDir,
 		sock,
 		env,
-		/** Run tmux against the isolated server ONLY (explicit -S socket path). */
+		/** Run tmux against the isolated choregos server ONLY (explicit -S socket path). */
 		tmux(args) {
 			return spawnSync("tmux", ["-S", sock, ...args], { env: stripTmuxVars(env), encoding: "utf8" });
 		},
+		/** Run tmux against ANOTHER socket in the same TMUX_TMPDIR (e.g. "default"). */
+		tmuxOnSocket(name, args) {
+			if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) throw new Error(`invalid tmux socket name: ${name}`);
+			return spawnSync("tmux", ["-S", join(sockDir, name), ...args], { env: stripTmuxVars(env), encoding: "utf8" });
+		},
 		killServer() {
 			// Hard safety assertions before any kill-server: never target the
-			// default/real tmux server.
+			// real/user tmux server.
 			if (!dir.startsWith(tmpdir()) || !basename(dir).startsWith("wf-tmux-")) {
 				throw new Error(`refusing to kill tmux server: unexpected temp dir ${dir}`);
 			}
@@ -192,8 +211,11 @@ export function isolatedTmuxEnv(baseEnv = process.env) {
 			if (cleanEnv.TMUX || cleanEnv.TMUX_PANE) {
 				throw new Error("refusing to kill tmux server: TMUX/TMUX_PANE leaked into env");
 			}
-			// Explicit -S socket: even a misconfigured env cannot reach the real server.
-			spawnSync("tmux", ["-S", sock, "kill-server"], { env: cleanEnv, encoding: "utf8" });
+			// Explicit -S sockets (every socket in the isolated dir): even a
+			// misconfigured env cannot reach the real server.
+			for (const name of existsSync(sockDir) ? readdirSync(sockDir) : []) {
+				spawnSync("tmux", ["-S", join(sockDir, name), "kill-server"], { env: cleanEnv, encoding: "utf8" });
+			}
 			cleanupDir(dir);
 		},
 	};

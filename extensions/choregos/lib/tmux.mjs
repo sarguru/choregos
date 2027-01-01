@@ -16,6 +16,54 @@ export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const WINDOW_RE = /^(@\d+|[A-Za-z0-9._-]{1,64})$/;
 export const PANE_RE = /^%\d+$/;
 
+/**
+ * Phase 0 security: ALL choregos tmux traffic runs on a dedicated socket
+ * (`tmux -L choregos`), never the user's default tmux server. Subagents must
+ * not be able to reach personal sessions via `tmux send-keys` and friends.
+ */
+export const DEFAULT_TMUX_SOCKET = "choregos";
+export const SOCKET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function isValidSocket(value) {
+	return typeof value === "string" && SOCKET_RE.test(value);
+}
+
+/** Config socket when valid, else the safe dedicated default. */
+export function resolveTmuxSocket(config) {
+	const socket = config?.tmux?.socket;
+	return isValidSocket(socket) ? socket : DEFAULT_TMUX_SOCKET;
+}
+
+/** tmux CLI args selecting the dedicated socket (must precede any subcommand). */
+export function tmuxSocketArgs(config) {
+	return ["-L", resolveTmuxSocket(config)];
+}
+
+/** Human-readable attach command for a tmux target on the dedicated socket. */
+export function formatTmuxAttach(config, target) {
+	const bin = "tmux";
+	const socket = resolveTmuxSocket(config);
+	if (typeof target === "string" && target.includes(":")) {
+		return `${bin} -L ${socket} select-window -t ${target} && ${bin} -L ${socket} attach -t =${target.split(":")[0]}`;
+	}
+	return `${bin} -L ${socket} attach -t ${target}`;
+}
+
+/**
+ * Copy of env with tmux CLIENT-binding vars removed (TMUX/TMUX_PANE would make
+ * a nested tmux client join the parent server instead of resolving via
+ * TMUX_TMPDIR / -L). TMUX_TMPDIR is PRESERVED: it isolates the socket path.
+ */
+export function cleanTmuxEnv(env = process.env) {
+	const out = {};
+	for (const [key, value] of Object.entries(env)) {
+		if (key === "TMUX" || key === "TMUX_PANE" || key === "TMUX_PLUGIN_MANAGER_PATH") continue;
+		if (value === undefined) continue;
+		out[key] = value;
+	}
+	return out;
+}
+
 export function isValidSession(value) {
 	return typeof value === "string" && SESSION_RE.test(value);
 }
@@ -61,7 +109,14 @@ export function resolveTmuxBin(config) {
 
 export function tmuxRun(config, args, opts = {}) {
 	const tmux = resolveTmuxBin(config);
-	const res = spawnSync(tmux, args, { encoding: "utf8", timeout: opts.timeoutMs ?? 10_000, ...opts.spawn });
+	// The dedicated socket args ALWAYS come before any subcommand so no personal
+	// tmux server is ever touched, even when the caller passes extra args.
+	const res = spawnSync(tmux, [...tmuxSocketArgs(config), ...args], {
+		encoding: "utf8",
+		timeout: opts.timeoutMs ?? 10_000,
+		...opts.spawn,
+		env: cleanTmuxEnv(opts.spawn?.env ?? process.env),
+	});
 	return { status: res.status ?? (res.error ? 1 : 0), stdout: res.stdout ?? "", stderr: res.stderr ?? "", error: res.error };
 }
 
@@ -317,7 +372,7 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 
 	const tmuxBin = resolveTmuxBin(config);
 	const attachedTtys = (inventory?.clients ?? []).filter((c) => c.sessionName === session).map((c) => c.tty);
-	const attachCmd = `exec ${shQuote(tmuxBin)} attach-session -t ${shQuote(`=${session}`)}`;
+	const attachCmd = `exec ${shQuote(tmuxBin)} -L ${shQuote(resolveTmuxSocket(config))} attach-session -t ${shQuote(`=${session}`)}`;
 
 	if (preference === "auto" || preference === "terminal") {
 		// AppleScript with zero string interpolation (all values passed via argv).

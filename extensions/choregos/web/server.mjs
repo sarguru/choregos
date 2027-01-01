@@ -189,21 +189,43 @@ export function createViewerServer(options = {}) {
 		return false;
 	}
 
-	function extractToken(req) {
+	/** Token from headers ONLY (X-WF-Token or Authorization: Bearer). Never cookies. */
+	function extractHeaderToken(req) {
 		const header = req.headers["x-wf-token"];
 		if (typeof header === "string" && header) return header;
 		const auth = req.headers.authorization;
 		if (typeof auth === "string" && auth.startsWith("Bearer ")) return auth.slice(7);
+		return undefined;
+	}
+
+	/** Token from the wf_token cookie; malformed percent-encoding never throws. */
+	function extractCookieToken(req) {
 		const cookie = req.headers.cookie ?? "";
 		for (const part of cookie.split(";")) {
 			const [k, ...v] = part.trim().split("=");
-			if (k === "wf_token") return decodeURIComponent(v.join("="));
+			if (k === "wf_token") {
+				try {
+					return decodeURIComponent(v.join("="));
+				} catch {
+					return undefined;
+				}
+			}
 		}
 		return undefined;
 	}
 
+	function extractToken(req) {
+		return extractHeaderToken(req) ?? extractCookieToken(req);
+	}
+
 	function authed(req) {
 		const provided = extractToken(req);
+		return provided !== undefined && timingSafeEqualStr(provided, token);
+	}
+
+	/** Mutations require an EXPLICIT header token (cookie-only POSTs are rejected). */
+	function hasValidHeaderToken(req) {
+		const provided = extractHeaderToken(req);
 		return provided !== undefined && timingSafeEqualStr(provided, token);
 	}
 
@@ -298,20 +320,23 @@ export function createViewerServer(options = {}) {
 		}
 		const path = url.pathname;
 
-		// Health is always open (liveness probe).
-		if (path === "/api/health") {
-			return sendJson(res, 200, { ok: true, pid: process.pid, version: VIEWER_VERSION, startedAt, remoteMode });
-		}
+		// The ENTIRE handler body lives inside try/catch: no malformed header
+		// (cookie, Origin, ...) may ever crash the server via an unhandled rejection.
+		try {
+			// Health is open WITHOUT auth, but ONLY for liveness probes (GET/HEAD):
+			// POST /api/health must fall through to the mutation auth checks.
+			if (path === "/api/health" && (req.method === "GET" || req.method === "HEAD")) {
+				return sendJson(res, 200, { ok: true, pid: process.pid, version: VIEWER_VERSION, startedAt, remoteMode });
+			}
 
-		if (!hostAllowed(req)) {
-			return sendText(res, 403, "Forbidden: invalid Host header");
-		}
+			if (!hostAllowed(req)) {
+				return sendText(res, 403, "Forbidden: invalid Host header");
+			}
 
-		if (remoteMode) {
-			// Non-localhost bind (e.g. Tailscale): EVERY endpoint except /api/health
-			// requires valid auth; the ?token= cookie-bootstrap redirect exists ONLY on
-			// GET / (the token is then stripped from history via the 302).
-			if (path === "/" && url.searchParams.has("token")) {
+			// Cookie bootstrap on GET /?token=<token> (BOTH localhost and remote):
+			// the token is stripped from history via the 302; non-GET requests never
+			// trigger bootstrap.
+			if (req.method === "GET" && path === "/" && url.searchParams.has("token")) {
 				const q = url.searchParams.get("token");
 				if (!q || !timingSafeEqualStr(q, token)) return sendText(res, 401, "Unauthorized: invalid token");
 				res.writeHead(302, {
@@ -324,36 +349,42 @@ export function createViewerServer(options = {}) {
 				res.end();
 				return;
 			}
-			if (!authed(req)) {
-				return sendText(res, 401, "Unauthorized: provide X-WF-Token header, Authorization: Bearer <token>, wf_token cookie, or ?token=<token> on GET /");
+
+			if (remoteMode) {
+				// Non-localhost bind (e.g. Tailscale): EVERY endpoint except GET/HEAD
+				// /api/health requires valid auth (header, cookie, or the ?token=
+				// bootstrap above).
+				if (!authed(req)) {
+					return sendText(res, 401, "Unauthorized: provide X-WF-Token header, Authorization: Bearer <token>, wf_token cookie, or ?token=<token> on GET /");
+				}
 			}
-			// CSRF protection applies in remote mode too: mutating requests must
-			// carry a same-origin Origin (when the browser sends one).
-			if (req.method !== "GET" && req.method !== "HEAD" && !sameOrigin(req)) {
-				return sendText(res, 403, "Forbidden: foreign Origin");
-			}
-		} else {
-			// Localhost: mutations require X-WF-Token + same-origin Origin.
+
+			// Phase 0 hardening: EVERY mutation (in localhost AND remote mode) must
+			// carry an EXPLICIT header token (X-WF-Token / Authorization: Bearer).
+			// - Unauthenticated POSTs with no Origin header ALWAYS fail (403).
+			// - Cookie-only POSTs (CSRF-style replay) ALWAYS fail (403).
 			if (req.method !== "GET" && req.method !== "HEAD") {
-				const provided = extractToken(req);
-				if (provided === undefined || !timingSafeEqualStr(provided, token)) {
+				if (!hasValidHeaderToken(req)) {
 					return sendText(res, 403, "Forbidden: missing or invalid X-WF-Token");
 				}
 				if (!sameOrigin(req)) {
 					return sendText(res, 403, "Forbidden: foreign Origin");
 				}
 			}
-		}
 
-		try {
 			if (req.method === "GET" && path === "/") {
 				let html = await readFile(UI_HTML_PATH, "utf8");
+				// Phase 0 hardening: the auth token is embedded ONLY for
+				// authenticated requests. An unauthenticated local process (including
+				// a subagent) gets a read-only dashboard with `const TOKEN = ""` and
+				// can never scrape the server secret in one GET.
+				const embeddedToken = authed(req) ? token : "";
 				// JSON.stringify safely escapes the token for JS string embedding, BUT
 				// a custom viewer.authToken containing "$'", "$&", or "</script>" could
 				// still corrupt String.replace semantics or break out of the script tag.
 				// Use a replacement CALLBACK (no $-pattern interpretation) and escape
 				// "<" as \u003c so no literal "</script>" can ever appear in the output.
-				html = html.replace('"__WF_TOKEN__"', () => JSON.stringify(token).replace(/</g, "\\u003c")).replaceAll("__WF_PORT__", String(effectivePort));
+				html = html.replace('"__WF_TOKEN__"', () => JSON.stringify(embeddedToken).replace(/</g, "\\u003c")).replaceAll("__WF_PORT__", String(effectivePort));
 				return sendText(res, 200, html, "text/html; charset=utf-8");
 			}
 
@@ -606,9 +637,12 @@ export function createViewerServer(options = {}) {
 			allowedHostSet = buildAllowedHostSet();
 			const displayHost = isLocalHost(bindHost) ? (bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost) : host;
 			const baseUrl = `http://${displayHost.includes(":") ? `[${displayHost}]` : displayHost}:${actualPort}`;
-			const url = remoteMode ? `${baseUrl}/?token=${token}` : baseUrl;
+			const authenticatedUrl = `${baseUrl}/?token=${encodeURIComponent(token)}`;
+			// Localhost also gets an authenticated URL (?token= cookie bootstrap): the
+			// CLI/viewer UX opens it so mutations work seamlessly after Phase 0.
+			const url = remoteMode ? authenticatedUrl : baseUrl;
 			await writeViewerLock(config, { pid: process.pid, host: displayHost, port: actualPort, url: baseUrl, token, startedAt, remoteMode });
-			return { url, authenticatedUrl: url, token, port: actualPort };
+			return { url, authenticatedUrl, token, port: actualPort };
 		},
 		async stop() {
 			await removeViewerLock(config);

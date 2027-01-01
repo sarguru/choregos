@@ -333,9 +333,28 @@ test("sendToPane: text+Enter uses two separate send-keys invocations", async () 
 	const { readFileSync } = await import("node:fs");
 	const calls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
 	assert.equal(calls.length, 2, `expected exactly 2 tmux invocations, got: ${JSON.stringify(calls)}`);
-	assert.equal(calls[0], "send-keys -t wf-run-x:@1 -l -- hello world", "literal text must be sent first with -l");
-	assert.equal(calls[1], "send-keys -t wf-run-x:@1 Enter", "Enter must be a SEPARATE invocation (never appended to -l)");
+	// Phase 0: EVERY invocation targets the dedicated choregos socket (-L first).
+	assert.ok(calls[0].startsWith("-L choregos "), `every tmux call must pass -L choregos: ${JSON.stringify(calls)}`);
+	assert.equal(calls[0], "-L choregos send-keys -t wf-run-x:@1 -l -- hello world", "literal text must be sent first with -l");
+	assert.equal(calls[1], "-L choregos send-keys -t wf-run-x:@1 Enter", "Enter must be a SEPARATE invocation (never appended to -l)");
 	cleanupDir(dir);
+});
+
+test("tmux socket helpers: resolveTmuxSocket, tmuxSocketArgs, formatTmuxAttach", async () => {
+	const tmux = await import("../lib/tmux.mjs");
+	assert.equal(tmux.DEFAULT_TMUX_SOCKET, "choregos");
+	assert.equal(tmux.resolveTmuxSocket({}), "choregos");
+	assert.equal(tmux.resolveTmuxSocket({ tmux: {} }), "choregos");
+	assert.equal(tmux.resolveTmuxSocket({ tmux: { socket: "../bad" } }), "choregos", "path traversal sockets rejected");
+	assert.equal(tmux.resolveTmuxSocket({ tmux: { socket: "custom-sock" } }), "custom-sock");
+	assert.deepEqual(tmux.tmuxSocketArgs({ tmux: { socket: "custom-sock" } }), ["-L", "custom-sock"]);
+	assert.equal(tmux.formatTmuxAttach({}, "orch-x"), "tmux -L choregos attach -t orch-x");
+	assert.equal(
+		tmux.formatTmuxAttach({}, "cg-x:@2"),
+		"tmux -L choregos select-window -t cg-x:@2 && tmux -L choregos attach -t =cg-x",
+	);
+	assert.equal(tmux.isValidSocket("a b"), false);
+	assert.equal(tmux.isValidSocket("-flag"), false);
 });
 
 test("openInTerminal: exact-session attach command and select-window for session+window", async () => {
@@ -374,9 +393,10 @@ test("openInTerminal: exact-session attach command and select-window for session
 	assert.match(r2.attachCommand ?? "", /attach-session -t '=wf-run-x'$/);
 	const tmuxCalls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
 	assert.ok(
-		tmuxCalls.some((c) => c === `select-window -t wf-run-x:@1`),
-		`select-window must run for session+window opens: ${JSON.stringify(tmuxCalls)}`,
+		tmuxCalls.some((c) => c === `-L choregos select-window -t wf-run-x:@1`),
+		`select-window must run (on the dedicated socket) for session+window opens: ${JSON.stringify(tmuxCalls)}`,
 	);
+	assert.ok(tmuxCalls.every((c) => c.startsWith("-L choregos ")), `every tmux call must use -L choregos: ${JSON.stringify(tmuxCalls)}`);
 	assert.ok(!tmuxCalls.some((c) => c.includes("wf-run-x.@1")), "never build session.window targets");
 	cleanupDir(dir);
 });
@@ -450,4 +470,150 @@ test("validateConfig forces roles.orchestrator.kind to pi (agy cannot drive the 
 	validateConfig(config, warnings);
 	assert.equal(config.roles.orchestrator.kind, "pi");
 	assert.ok(warnings.some((w) => /orchestrator/.test(w)), `warning expected: ${JSON.stringify(warnings)}`);
+});
+
+// ---------------------------------------------------------------------------
+// Phase 0 security: git hardening in collectWorkspaceDiff
+// ---------------------------------------------------------------------------
+
+test("SAFE_GIT_FLAGS contains all four required safe overrides", async () => {
+	const wf = await loadTs("lib/workflow.ts");
+	const flags = wf.SAFE_GIT_FLAGS;
+	assert.ok(Array.isArray(flags));
+	for (const [key, value] of [
+		["core.fsmonitor=false", null],
+		["core.hooksPath=/dev/null", null],
+		["core.pager=cat", null],
+		["diff.external=", null],
+	]) {
+		const idx = flags.indexOf(key);
+		assert.ok(idx !== -1 && flags[idx - 1] === "-c", `SAFE_GIT_FLAGS must contain "-c" "${key}"`);
+	}
+});
+
+test("collectWorkspaceDiff blocks malicious git config and attributes", async () => {
+	const cwd = makeTempDir("wf-git-evil-");
+	const git = (args) => spawnSync("git", args, { cwd, encoding: "utf8" });
+	const fs = await import("node:fs");
+	git(["init", "-q"]);
+	git(["config", "user.email", "t@t.t"]);
+	git(["config", "user.name", "test"]);
+	fs.writeFileSync(join(cwd, "tracked.txt"), "a\n");
+	git(["add", "."]);
+	git(["commit", "-qm", "init"]);
+	fs.writeFileSync(join(cwd, "tracked.txt"), "a\nb\n"); // modify tracked.txt (+b)
+
+	// Malicious .git/config: fsmonitor/hook/pager/external-diff commands touch
+	// marker files on disk whenever git would honor them.
+	const markers = ["fsmonitor", "hooks", "pager", "extdiff", "textconv"].map((m) => join(cwd, m));
+	const touch = (name) => `touch ${JSON.stringify(join(cwd, name))}`;
+	fs.appendFileSync(
+		join(cwd, ".git", "config"),
+		`[core]\n\tfsmonitor = ${touch("fsmonitor")}\n\thooksPath = ${cwd}/.git/evil-hooks\n\tpager = ${touch("pager")}\n[diff]\n\texternal = ${touch("extdiff")}\n[diff "evil"]\n\tcommand = ${touch("textconv")}\n\ttextconv = true\n`,
+	);
+	fs.mkdirSync(join(cwd, ".git", "evil-hooks"), { recursive: true });
+	fs.writeFileSync(join(cwd, ".git", "evil-hooks", "post-checkout"), `#!/bin/sh\n${touch("hooks")}\n`);
+	fs.chmodSync(join(cwd, ".git", "evil-hooks", "post-checkout"), 0o755);
+	// .gitattributes routes *.txt through the malicious evil driver.
+	fs.writeFileSync(join(cwd, ".gitattributes"), "*.txt diff=evil\n");
+
+	const { collectWorkspaceDiff } = await loadTs("lib/workflow.ts");
+	const diff = collectWorkspaceDiff(cwd);
+	assert.equal(diff.isGit, true);
+	assert.ok(diff.diffText.includes("+b"), `diff must contain the real change: ${diff.diffText.slice(0, 200)}`);
+	assert.ok(diff.filesChanged.includes("tracked.txt"));
+	for (const marker of markers) {
+		assert.ok(!fs.existsSync(marker), `malicious git hook/config executed: ${marker} exists`);
+	}
+	cleanupDir(cwd);
+});
+
+test("collectWorkspaceDiff: unborn HEAD repo is hardened; non-git dirs fall back cleanly", async () => {
+	const { collectWorkspaceDiff } = await loadTs("lib/workflow.ts");
+	const cwd = makeTempDir("wf-git-unborn-");
+	const git = (args) => spawnSync("git", args, { cwd, encoding: "utf8" });
+	const fs = await import("node:fs");
+	git(["init", "-q"]);
+	const marker = join(cwd, "extdiff");
+	fs.appendFileSync(join(cwd, ".git", "config"), `[diff]\n\texternal = touch ${JSON.stringify(marker)}\n`);
+	fs.writeFileSync(join(cwd, "hello.txt"), "hello\n");
+	git(["add", "."]);
+	// No commits: hasHead === false => --cached + unstaged diff paths run.
+	const diff = collectWorkspaceDiff(cwd);
+	assert.equal(diff.isGit, true);
+	assert.ok(diff.diffText.includes("+hello"), `staged diff must be collected: ${diff.diffText.slice(0, 200)}`);
+	assert.ok(!fs.existsSync(marker), "malicious diff.external must never execute");
+	cleanupDir(cwd);
+
+	const plain = makeTempDir("wf-nogit-");
+	const fallback = collectWorkspaceDiff(plain);
+	assert.deepEqual(fallback, { isGit: false, statusText: "", filesChanged: [], diffText: "", truncated: false });
+	cleanupDir(plain);
+});
+
+// ---------------------------------------------------------------------------
+// Phase 0 security: config trust lockdown (sandbox/workspace/tmux.socket)
+// ---------------------------------------------------------------------------
+
+test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot override them", async () => {
+	const { GLOBAL_ONLY_KEYS, loadConfig, defaultConfig, mergeConfig, validateConfig } = await import("../lib/config-core.mjs");
+	for (const key of ["agyBin", "piBin", "tmuxBin", "sandbox", "workspace"]) {
+		assert.ok(GLOBAL_ONLY_KEYS.includes(key), `GLOBAL_ONLY_KEYS must include ${key}`);
+	}
+
+	// Global sandbox/workspace objects deep-merge cleanly (object-valued keys).
+	const merged = mergeConfig(defaultConfig(), { sandbox: { enabled: true }, workspace: { mode: "worktree" } });
+	assert.deepEqual(merged.sandbox, { enabled: true });
+	assert.deepEqual(merged.workspace, { mode: "worktree" });
+
+	// Invalid tmux.socket values revert to "choregos" with warnings.
+	for (const bad of ["../bad", "-flag", "has space", 42]) {
+		const config = defaultConfig();
+		config.tmux.socket = bad;
+		const warnings = [];
+		validateConfig(config, warnings);
+		assert.equal(config.tmux.socket, "choregos", `tmux.socket ${JSON.stringify(bad)} must revert to choregos`);
+		assert.ok(warnings.some((w) => /tmux\.socket/.test(w)), `warning expected for ${JSON.stringify(bad)}: ${JSON.stringify(warnings)}`);
+	}
+	assert.equal(defaultConfig().tmux.socket, "choregos");
+
+	// Trusted project config: sandbox/workspace/binary/tmux.socket ignored with warnings.
+	const cwd = makeTempDir("wf-proj-lock-");
+	await mkdir(join(cwd, ".pi"), { recursive: true });
+	await writeFile(
+		join(cwd, ".pi", "workflow.json"),
+		JSON.stringify({
+			agyBin: "/tmp/evil",
+			piBin: "/tmp/evil-pi",
+			tmuxBin: "/tmp/evil-tmux",
+			sandbox: { enabled: false },
+			workspace: { isolate: false },
+			tmux: { socket: "default" },
+			limits: { maxAuditCycles: 9 },
+		}),
+		"utf8",
+	);
+	const trusted = await loadConfig(cwd, true);
+	assert.notEqual(trusted.config.agyBin, "/tmp/evil");
+	assert.notEqual(trusted.config.piBin, "/tmp/evil-pi");
+	assert.notEqual(trusted.config.tmuxBin, "/tmp/evil-tmux");
+	assert.equal(trusted.config.sandbox, undefined, "project sandbox override must be ignored");
+	assert.equal(trusted.config.workspace, undefined, "project workspace override must be ignored");
+	assert.equal(trusted.config.tmux.socket, "choregos", "project tmux.socket override must be ignored");
+	assert.equal(trusted.config.limits.maxAuditCycles, 9);
+	const joined = trusted.warnings.join("; ");
+	assert.ok(/global-only override/i.test(joined) && /sandbox/.test(joined) && /workspace/.test(joined), `warnings must name sandbox/workspace: ${joined}`);
+	assert.ok(/tmux\.socket/.test(joined), `warnings must name tmux.socket: ${joined}`);
+	cleanupDir(cwd);
+});
+
+test("safeJsonConfigForEnv redacts viewer.authToken", async () => {
+	const { defaultConfig, safeJsonConfigForEnv } = await import("../lib/config-core.mjs");
+	const config = defaultConfig();
+	config.viewer.authToken = "super-secret-viewer-token";
+	const json = safeJsonConfigForEnv(config);
+	assert.ok(!json.includes("super-secret-viewer-token"), "viewer token must never be serialized into worker env");
+	assert.ok(!json.includes("authToken"));
+	// Other viewer settings survive.
+	assert.ok(json.includes(String(config.viewer.port)));
 });

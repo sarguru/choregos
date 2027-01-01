@@ -11,7 +11,6 @@
  *   - recoverRunOnDisk() / abortRunOnDisk(): shared atomic state transitions
  *     used by lib/workflow.ts and web/server.mjs.
  */
-import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -29,6 +28,8 @@ import {
 	writeFileAtomic,
 } from "./state-core.mjs";
 import {
+	formatTmuxAttach,
+	hasSession,
 	isValidPane,
 	isValidSession,
 	isValidWindow,
@@ -197,25 +198,21 @@ export async function spawnDetachedOrchestrator({ config, cwd, runDir, state, mo
 	await writeFile(join(orchDir, "run.sh.env"), `PI_WORKFLOW_DETACHED=1\nPI_WORKFLOW_RUN_ID=${state.runId}\n`, "utf8");
 	await import("node:fs/promises").then(({ chmod }) => chmod(scriptFile, 0o755));
 
-	const res = spawnSync(
-		tmuxBin,
-		[
-			"new-session",
-			"-d",
-			"-s",
-			orchSession,
-			"-n",
-			"orchestrator",
-			"-c",
-			cwd,
-			"-P",
-			"-F",
-			"#{window_id}\t#{pane_id}",
-			"bash",
-			scriptFile,
-		],
-		{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-	);
+	const res = tmuxRun(config, [
+		"new-session",
+		"-d",
+		"-s",
+		orchSession,
+		"-n",
+		"orchestrator",
+		"-c",
+		cwd,
+		"-P",
+		"-F",
+		"#{window_id}\t#{pane_id}",
+		"bash",
+		scriptFile,
+	]);
 	if (res.status !== 0) {
 		throw new Error(`tmux new-session failed for orchestrator ${orchSession}: ${(res.stderr || res.error?.message || "unknown error").trim()}`);
 	}
@@ -259,7 +256,7 @@ export async function spawnDetachedOrchestrator({ config, cwd, runDir, state, mo
 		tmuxPaneId: paneId,
 		pid: pid ?? -1,
 		model,
-		attachCommand: `tmux attach -t ${orchSession}`,
+		attachCommand: formatTmuxAttach(config, orchSession),
 	};
 }
 
@@ -391,7 +388,7 @@ export async function resumeOrchestrator({
 	const existingPane = state.orchestrator?.tmuxWindowId && isValidWindow(state.orchestrator.tmuxWindowId)
 		? paneStatus(config, state.orchestrator.tmuxWindowId, state.orchestrator.tmuxSession)
 		: undefined;
-	const sessionExists = isValidSession(orchSession) && spawnSync(resolveTmuxBin(config), ["has-session", "-t", `=${orchSession}`], { encoding: "utf8" }).status === 0;
+	const sessionExists = isValidSession(orchSession) && hasSession(config, orchSession);
 
 	if (sessionExists) {
 		// The orch session still exists. NEVER call `new-session` on an existing
@@ -399,11 +396,7 @@ export async function resumeOrchestrator({
 		// add a new window to the existing session.
 		const targetPane = existingPane?.paneDead ? existingPane.paneId : findDeadPaneInSession(config, orchSession);
 		if (targetPane) {
-			const respawn = spawnSync(
-				resolveTmuxBin(config),
-				["respawn-pane", "-k", "-t", targetPane, "-c", cwd, "bash", resumeScriptFile],
-				{ encoding: "utf8" },
-			);
+			const respawn = tmuxRun(config, ["respawn-pane", "-k", "-t", targetPane, "-c", cwd, "bash", resumeScriptFile]);
 			if (respawn.status !== 0) {
 				return { ok: false, error: `tmux respawn-pane failed: ${(respawn.stderr || "").trim()}` };
 			}
@@ -411,11 +404,7 @@ export async function resumeOrchestrator({
 			windowId = loc?.windowId;
 			paneId = targetPane;
 		} else {
-			const created = spawnSync(
-				resolveTmuxBin(config),
-				["new-window", "-d", "-t", `=${orchSession}`, "-n", "orchestrator-resumed", "-c", cwd, "-P", "-F", "#{window_id}\t#{pane_id}", "bash", resumeScriptFile],
-				{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-			);
+			const created = tmuxRun(config, ["new-window", "-d", "-t", `=${orchSession}`, "-n", "orchestrator-resumed", "-c", cwd, "-P", "-F", "#{window_id}\t#{pane_id}", "bash", resumeScriptFile]);
 			if (created.status !== 0) {
 				return { ok: false, error: `tmux new-window failed for resumed orchestrator ${orchSession}: ${(created.stderr || "").trim()}` };
 			}
@@ -423,11 +412,7 @@ export async function resumeOrchestrator({
 			tmuxRun(config, ["set-option", "-w", "-t", windowId || orchSession, "remain-on-exit", "on"]);
 		}
 	} else {
-		const created = spawnSync(
-			resolveTmuxBin(config),
-			["new-session", "-d", "-s", orchSession, "-n", "orchestrator", "-c", cwd, "-P", "-F", "#{window_id}\t#{pane_id}", "bash", resumeScriptFile],
-			{ encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-		);
+		const created = tmuxRun(config, ["new-session", "-d", "-s", orchSession, "-n", "orchestrator", "-c", cwd, "-P", "-F", "#{window_id}\t#{pane_id}", "bash", resumeScriptFile]);
 		if (created.status !== 0) {
 			return { ok: false, error: `tmux new-session failed for resumed orchestrator ${orchSession}: ${(created.stderr || "").trim()}` };
 		}
@@ -474,7 +459,7 @@ export async function resumeOrchestrator({
 		resumedCount,
 		sessionId,
 		mode,
-		attachCommand: `tmux attach -t ${orchSession}`,
+		attachCommand: formatTmuxAttach(config, orchSession),
 	};
 }
 

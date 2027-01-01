@@ -22,7 +22,7 @@ import {
 	type PlannerStructured,
 } from "./prompts.js";
 import { killTmuxSession, runStep, type StepResult } from "./runner.js";
-import { resolveTmuxBin } from "./tmux.mjs";
+import { formatTmuxAttach, resolveTmuxBin, tmuxRun } from "./tmux.mjs";
 import {
 	abortRunOnDisk,
 	recoverRunOnDisk,
@@ -53,8 +53,22 @@ export interface WorkspaceDiff {
 const MAX_DIFF_CHARS = 40_000;
 const MAX_DIFF_FILES = 200;
 
+/**
+ * Phase 0 security hardening: safe git config overrides prepended to EVERY git
+ * invocation that runs against worker-controlled repositories. A malicious
+ * `.git/config` must never execute code via fsmonitor hooks, git hooks,
+ * external pagers, or external diff drivers.
+ */
+export const SAFE_GIT_FLAGS: readonly string[] = [
+	"-c", "core.fsmonitor=false",
+	"-c", "core.hooksPath=/dev/null",
+	"-c", "core.pager=cat",
+	"-c", "diff.external=",
+];
+
 export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS): WorkspaceDiff {
-	const git = (args: string[]) => spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
+	const git = (args: string[]) =>
+		spawnSync("git", [...SAFE_GIT_FLAGS, ...args], { cwd, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
 	const inside = git(["rev-parse", "--is-inside-work-tree"]);
 	if (inside.status !== 0 || inside.stdout.trim() !== "true") {
 		return { isGit: false, statusText: "", filesChanged: [], diffText: "", truncated: false };
@@ -79,10 +93,10 @@ export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS): Wo
 	// empty diff); only `git status -u<mode>` takes that form. Default unified
 	// context (3) is used for diffs.
 	if (hasHead) {
-		diff = git(["-c", "core.quotepath=false", "diff", "HEAD"]).stdout ?? "";
+		diff = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]).stdout ?? "";
 	} else {
-		const cached = git(["-c", "core.quotepath=false", "diff", "--cached"]).stdout ?? "";
-		const unstaged = git(["-c", "core.quotepath=false", "diff"]).stdout ?? "";
+		const cached = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached"]).stdout ?? "";
+		const unstaged = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv"]).stdout ?? "";
 		diff = `${cached}${unstaged}`;
 	}
 	let truncated = false;
@@ -1270,7 +1284,7 @@ export async function workflowStatus(opts: {
 	];
 	if (state.orchestrator?.tmuxSession) {
 		const orch = state.orchestrator;
-		lines.push(`Orchestrator: ${orch.tmuxSession} (attach: tmux attach -t ${orch.tmuxSession}; pid ${orch.pid}${orch.resumedCount ? `, resumed ${orch.resumedCount}x` : ""})`);
+		lines.push(`Orchestrator: ${orch.tmuxSession} (attach: ${formatTmuxAttach(opts.config, orch.tmuxSession)}; pid ${orch.pid}${orch.resumedCount ? `, resumed ${orch.resumedCount}x` : ""})`);
 	} else if (state.orchestrator?.launchMode === "inline") {
 		lines.push(`Orchestrator: inline in the launching pi session (pid ${state.orchestrator.pid ?? "?"})`);
 	}
@@ -1278,13 +1292,10 @@ export async function workflowStatus(opts: {
 		lines.push(`Active step: ${state.activeStep.roleName} ${state.activeStep.stepId} (window ${state.activeStep.tmuxWindow ?? "?"}, deadline ${state.activeStep.deadlineAt})`);
 	}
 	if (opts.config.tmux.enabled) {
-		lines.push(`tmux session: ${state.tmuxSession} (attach with: tmux attach -t ${state.tmuxSession})`);
+		lines.push(`tmux session: ${state.tmuxSession} (attach with: ${formatTmuxAttach(opts.config, state.tmuxSession)})`);
 	}
 	try {
-		const tmux = resolveTmuxBin(opts.config);
-		const res = spawnSync(tmux, ["list-windows", "-t", `=${state.tmuxSession}`, "-F", "  #{window_name}"], {
-			encoding: "utf8",
-		});
+		const res = tmuxRun(opts.config, ["list-windows", "-t", `=${state.tmuxSession}`, "-F", "  #{window_name}"]);
 		if (res.status === 0 && (res.stdout ?? "").trim()) lines.push("tmux windows:", res.stdout.trimEnd());
 	} catch {
 		/* tmux unavailable */

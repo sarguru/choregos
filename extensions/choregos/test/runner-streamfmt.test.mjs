@@ -268,3 +268,218 @@ test("killProcessGroup escalates SIGTERM -> SIGKILL for a TERM-ignoring process"
 		cleanupDir(dir);
 	}
 });
+// ---------------------------------------------------------------------------
+// Phase 0 security: env scrubbing in run.sh / direct spawn, dedicated tmux socket
+// ---------------------------------------------------------------------------
+
+const SECRETS_TO_SET = {
+	AWS_ACCESS_KEY_ID: "aws-key-id-secret",
+	AWS_SECRET_ACCESS_KEY: "aws-secret-secret",
+	AWS_SESSION_TOKEN: "aws-session-secret",
+	AWS_PROFILE: "aws-profile-secret",
+	SSH_AUTH_SOCK: "/tmp/fake-agent.sock",
+	GITHUB_TOKEN: "ghp_leaked",
+	GH_TOKEN: "ghs_leaked",
+	NPM_TOKEN: "npm_leaked",
+	GOOGLE_APPLICATION_CREDENTIALS: "/tmp/fake-gcp.json",
+	AZURE_CLIENT_SECRET: "azure_leaked",
+	KUBECONFIG: "/tmp/fake-kubeconfig",
+	ANTHROPIC_API_KEY: "keep-llm-key",
+};
+
+async function runScrubStep(config, stepDir, envLogPath, tmuxSession) {
+	const { runStep } = await loadTs("lib/runner.ts");
+	// Fake pi that dumps the relevant env into a log file (read from stdin).
+	const { writeFileSync, chmodSync, mkdirSync } = await import("node:fs");
+	mkdirSync(stepDir, { recursive: true });
+	const fakePi = join(stepDir, "..", "fake-pi.sh");
+	writeFileSync(
+		fakePi,
+		`#!/bin/bash\ncat > /dev/null\n{\n  echo "AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID"\n  echo "AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY"\n  echo "AWS_SESSION_TOKEN=$AWS_SESSION_TOKEN"\n  echo "AWS_PROFILE=$AWS_PROFILE"\n  echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK"\n  echo "GITHUB_TOKEN=$GITHUB_TOKEN"\n  echo "GH_TOKEN=$GH_TOKEN"\n  echo "NPM_TOKEN=$NPM_TOKEN"\n  echo "GOOGLE_APPLICATION_CREDENTIALS=$GOOGLE_APPLICATION_CREDENTIALS"\n  echo "AZURE_CLIENT_SECRET=$AZURE_CLIENT_SECRET"\n  echo "KUBECONFIG=$KUBECONFIG"\n  echo "ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY"\n  echo "PI_WORKFLOW_ROLE=$PI_WORKFLOW_ROLE"\n  [ -n "$PATH" ] && echo "PATH_PRESENT=yes"\n  [ -n "$HOME" ] && echo "HOME_PRESENT=yes"\n} > ${JSON.stringify(envLogPath)}\necho '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"done"}],"stopReason":"stop"}}'\n`,
+		"utf8",
+	);
+	chmodSync(fakePi, 0o755);
+	config.piBin = fakePi;
+	return runStep({
+		roleName: "worker",
+		role: { kind: "pi", model: "m", timeoutMinutes: 5 },
+		config,
+		runDir: join(stepDir, ".."),
+		stepDir,
+		stepId: "worker-c1",
+		cwd: process.cwd(),
+		prompt: "test prompt",
+		env: { PI_WORKFLOW_ROLE: "worker" },
+		tmuxSession,
+	});
+}
+
+test("runStep direct spawn scrubs secrets but keeps runtime + LLM env vars", async (t) => {
+	const saved = {};
+	for (const [key, value] of Object.entries(SECRETS_TO_SET)) {
+		saved[key] = process.env[key];
+		process.env[key] = value;
+	}
+	t.after(() => {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+
+	const config = await testConfig();
+	config.tmux.enabled = false; // direct spawn path (scrubEnvObject defense in depth)
+	config.viewer.authToken = "super-secret-viewer-token";
+	const base = mkdtempSync(join(tmpdir(), "wf-scrub-"));
+	const stepDir = join(base, "step");
+	const envLogPath = join(base, "child-env.log");
+	const result = await runScrubStep(config, stepDir, envLogPath);
+	assert.equal(result.ok, true, result.error);
+
+	const childEnv = readFileSync(envLogPath, "utf8");
+	for (const key of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "SSH_AUTH_SOCK", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_SECRET", "KUBECONFIG"]) {
+		const line = childEnv.split("\n").find((l) => l.startsWith(`${key}=`));
+		assert.ok(line, `${key} must still be reported`);
+		assert.equal(line.split("=").slice(1).join("="), "", `${key} must be unset in the child env`);
+	}
+	assert.match(childEnv, /ANTHROPIC_API_KEY=keep-llm-key/, "LLM provider keys are deliberately preserved");
+	assert.match(childEnv, /PI_WORKFLOW_ROLE=worker/, "explicit step env exports survive the scrub");
+	assert.match(childEnv, /PATH_PRESENT=yes/);
+	assert.match(childEnv, /HOME_PRESENT=yes/);
+
+	// run.sh: scrub block present BEFORE export PATH / env exports; viewer token redacted.
+	const script = readFileSync(join(stepDir, "run.sh"), "utf8");
+	assert.match(script, /# Scrub sensitive environment variables inherited from shell\/tmux server/);
+	const unsetIdx = script.indexOf("unset SSH_AUTH_SOCK");
+	const prefixLoopIdx = script.indexOf('"${!AWS_@}"');
+	const pathIdx = script.indexOf("export PATH=");
+	assert.ok(unsetIdx !== -1 && unsetIdx < pathIdx, "unset block must precede export PATH");
+	assert.ok(prefixLoopIdx !== -1 && prefixLoopIdx < pathIdx, "${!PREFIX@} loop must precede export PATH");
+	assert.match(script, /\[ -n "\$_v" \] && unset "\$_v"/);
+	assert.doesNotMatch(script, /super-secret-viewer-token/, "viewer.authToken must never reach run.sh");
+
+	// safeJsonConfigForEnv redaction (what PI_WORKFLOW_CONFIG_JSON carries).
+	const { safeJsonConfigForEnv } = await import("../lib/config-core.mjs");
+	assert.ok(!safeJsonConfigForEnv(config).includes("super-secret-viewer-token"));
+	cleanupDir(base);
+});
+
+test("runStep tmux path scrubs secrets inherited from the tmux server and keeps $TMUX on choregos", async (t) => {
+	const saved = {};
+	for (const [key, value] of Object.entries(SECRETS_TO_SET)) {
+		saved[key] = process.env[key];
+		process.env[key] = value;
+	}
+	t.after(() => {
+		for (const [key, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	});
+
+	const { isolatedTmuxEnv } = await import("./helpers.mjs");
+	const tmuxEnv = isolatedTmuxEnv();
+	t.after(() => tmuxEnv.killServer());
+
+	// Seed the isolated tmux SERVER with leaked secrets in its global env:
+	// every pane (including production-launched ones on -L choregos) inherits them.
+	const seed = spawnSync("tmux", ["-S", tmuxEnv.sock, "new-session", "-d", "-s", "seed-env", "sleep 60"], {
+		env: { ...tmuxEnv.env, AWS_SECRET_ACCESS_KEY: "leaked", SSH_AUTH_SOCK: "/tmp/fake.sock", GH_TOKEN: "ghp_leaked" },
+		encoding: "utf8",
+	});
+	assert.equal(seed.status, 0, seed.stderr);
+
+	const config = await testConfig();
+	config.tmux.enabled = true;
+	const base = mkdtempSync(join(tmpdir(), "wf-scrub-tmux-"));
+	const stepDir = join(base, "step");
+	const envLogPath = join(base, "pane-env.log");
+	const result = await runScrubStep(config, stepDir, envLogPath, "cg-scrub-tmux");
+	assert.equal(result.ok, true, result.error);
+
+	const paneEnv = readFileSync(envLogPath, "utf8");
+	for (const key of ["AWS_SECRET_ACCESS_KEY", "SSH_AUTH_SOCK", "GH_TOKEN"]) {
+		const line = paneEnv.split("\n").find((l) => l.startsWith(`${key}=`));
+		assert.ok(line, `${key} must still be reported`);
+		assert.equal(line.split("=").slice(1).join("="), "", `${key} must be scrubbed inside the tmux pane too`);
+	}
+	assert.match(paneEnv, /ANTHROPIC_API_KEY=keep-llm-key/);
+	// run.sh must NOT unset TMUX: inside the pane it still points at the
+	// dedicated choregos socket (unsetting would fall back to default).
+	const script = readFileSync(join(stepDir, "run.sh"), "utf8");
+	assert.doesNotMatch(script, /unset[^\n]*\bTMUX\b(?!_TMPDIR)/);
+	cleanupDir(base);
+});
+
+test("runStep (tmux) and workflowStatus route every tmux call through -L choregos", async () => {
+	const { runStep } = await loadTs("lib/runner.ts");
+	const dir = mkdtempSync(join(tmpdir(), "wf-socketlog-"));
+	const logPath = join(dir, "tmux.log");
+	const fakeTmux = join(dir, "fake-tmux.sh");
+	writeFileSync(
+		fakeTmux,
+		`#!/bin/bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(logPath)}\nsub="$1"; [ "$1" = "-L" ] && sub="$3"\ncase "$sub" in\n  has-session) exit 1 ;;\n  new-session|new-window) printf '@9\\t%%9\\n' ;;\n  list-panes) printf '%%9\\t1\\n' ;; # dead pane: ends the step quickly\n  *) exit 0 ;;\nesac\n`,
+		"utf8",
+	);
+	const { chmodSync } = await import("node:fs");
+	chmodSync(fakeTmux, 0o755);
+
+	const config = await testConfig();
+	config.tmux.enabled = true;
+	config.tmuxBin = fakeTmux;
+	const stepDir = join(dir, "step");
+	const result = await runStep({
+		roleName: "planner",
+		role: { kind: "agy", model: "m", timeoutMinutes: 1 },
+		config,
+		runDir: dir,
+		stepDir,
+		stepId: "plan-v1",
+		cwd: process.cwd(),
+		prompt: "test",
+		tmuxSession: "cg-socketlog",
+	});
+	// The fake tmux never executes the step script, so the runner reports the
+	// dead-pane teardown; what matters is the recorded argv stream.
+	assert.equal(result.ok, false);
+	const calls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
+	assert.ok(calls.length > 0, "fake tmux must have been invoked");
+	for (const call of calls) {
+		assert.ok(call.startsWith("-L choregos "), `every tmux call must start with -L choregos: ${call}`);
+	}
+
+	// Custom socket config is respected.
+	const customConfig = await testConfig();
+	customConfig.tmux.enabled = true;
+	customConfig.tmuxBin = fakeTmux;
+	customConfig.tmux.socket = "custom-sock";
+	writeFileSync(logPath, "", "utf8");
+	await runStep({
+		roleName: "planner",
+		role: { kind: "agy", model: "m", timeoutMinutes: 1 },
+		config: customConfig,
+		runDir: dir,
+		stepDir: join(dir, "step2"),
+		stepId: "plan-v1",
+		cwd: process.cwd(),
+		prompt: "test",
+		tmuxSession: "cg-socketlog2",
+	});
+	const customCalls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
+	assert.ok(customCalls.length > 0);
+	for (const call of customCalls) {
+		assert.ok(call.startsWith("-L custom-sock "), `custom tmux.socket must be respected: ${call}`);
+	}
+
+	// workflowStatus list-windows also goes through tmuxRun (-L <socket>).
+	const stateMod = await loadTs("lib/state.ts");
+	const wf = await loadTs("lib/workflow.ts");
+	writeFileSync(logPath, "", "utf8");
+	const { runDir } = await stateMod.createRun(dir, config, "socket test", "sock-1");
+	const status = await wf.workflowStatus({ config, cwd: dir, runId: "sock-1" });
+	assert.equal(status.found, true);
+	const statusCalls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
+	assert.ok(statusCalls.some((c) => c.startsWith("-L choregos list-windows")), `workflowStatus must use -L choregos: ${JSON.stringify(statusCalls)}`);
+	assert.match(status.text, /tmux -L choregos attach -t cg-sock-1/);
+	cleanupDir(dir);
+});
