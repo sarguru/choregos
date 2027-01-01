@@ -91,6 +91,16 @@ export function defaultConfig() {
 			runsDir: "~/.pi/agent/workflow-runs",
 			defaultMode: "detached",
 		},
+		// Repo-local git worktree isolation + automatic draft-PR finalization.
+		// Global-config-only: a project config can never weaken it.
+		workspace: {
+			mode: "worktree",
+			worktreesDir: ".choregos/worktrees",
+			branchPrefix: "choregos",
+			remote: "origin",
+			autoFinalize: true,
+			cleanupOnAbort: "never",
+		},
 		viewer: {
 			host: "127.0.0.1",
 			port: 7745,
@@ -129,6 +139,34 @@ const GLOBAL_OBJECT_KEYS = ["sandbox", "workspace"];
 
 /** Socket name validation, identical to lib/tmux.mjs SOCKET_RE (no cyclic import). */
 const SOCKET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Safe git ref fragment (mirrors lib/worktree.mjs SAFE_REF_RE). */
+const REF_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+/** Safe git branch prefix: max 40 chars per spec §2. */
+const BRANCH_PREFIX_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,39}$/;
+/** Safe remote name: no leading dash (blocks flag injection), no slashes. */
+const REMOTE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function startsWithSlash(value) {
+	return value.charCodeAt(0) === 47; // '/'
+}
+
+function endsWithSlash(value) {
+	return value.endsWith("/");
+}
+
+function isUnsafeRef(value) {
+	return value.includes("..") || value.includes("//") || startsWithSlash(value) || endsWithSlash(value) || value.endsWith(".");
+}
+
+/** Validate a relative repo-local worktrees dir (rejects .. / . / .git paths). */
+function validateRelativeWorktreesDir(value) {
+	const segments = value.split("/").filter((s) => s !== "" && s !== ".");
+	if (segments.length === 0) return false;
+	if (segments.includes("..")) return false;
+	// Reject any .git component (the git dir itself or anything inside it).
+	if (segments.some((s) => s === ".git")) return false;
+	return true;
+}
 
 export function mergeConfig(base, patch) {
 	const defaults = defaultConfig();
@@ -139,6 +177,7 @@ export function mergeConfig(base, patch) {
 		tmux: { ...base.tmux },
 		workflow: { ...base.workflow },
 		viewer: { ...defaults.viewer, ...(base.viewer ?? {}) },
+		workspace: { ...defaults.workspace, ...(isPlainObject(base.workspace) ? base.workspace : {}) },
 	};
 	if (!isPlainObject(patch)) return out;
 
@@ -274,6 +313,81 @@ export function validateConfig(config, warnings = []) {
 	if (config.workflow.defaultMode !== "detached" && config.workflow.defaultMode !== "inline") {
 		warnings.push(`workflow config: workflow.defaultMode must be "detached" or "inline" (got ${config.workflow.defaultMode}); using "detached".`);
 		config.workflow.defaultMode = defaults.workflow.defaultMode;
+	}
+
+	// --- workspace: repo-local git worktree isolation (global-config-only) ---
+	const wsDefaults = defaults.workspace;
+	// A non-plain-object `workspace` (array/string/number, or validateConfig called
+	// directly with a malformed value) is replaced wholesale by the defaults.
+	if (!isPlainObject(config.workspace)) {
+		if (config.workspace !== undefined) {
+			warnings.push(`workflow config: workspace must be an object (got ${JSON.stringify(config.workspace)}); using defaults.`);
+		}
+		config.workspace = { ...wsDefaults };
+	} else {
+		for (const key of Object.keys(wsDefaults)) {
+			if (config.workspace[key] === undefined) config.workspace[key] = wsDefaults[key];
+		}
+	}
+	if (config.workspace.mode !== "worktree" && config.workspace.mode !== "inplace") {
+		warnings.push(`workflow config: workspace.mode must be "worktree" or "inplace" (got ${JSON.stringify(config.workspace.mode)}); using "${wsDefaults.mode}".`);
+		config.workspace.mode = wsDefaults.mode;
+	}
+	{
+		const raw = config.workspace.worktreesDir;
+		if (typeof raw !== "string" || !raw.trim()) {
+			if (raw !== undefined) warnings.push(`workflow config: workspace.worktreesDir must be a non-empty string (got ${JSON.stringify(raw)}); using "${wsDefaults.worktreesDir}".`);
+			config.workspace.worktreesDir = wsDefaults.worktreesDir;
+		} else if (raw.startsWith("/") || raw.startsWith("~")) {
+			// Absolute/`~` roots are allowed but must not be the filesystem root
+			// (normalized, so "//", "/./", or "~//" cannot sneak past the check).
+			if (resolve(expandHome(raw)) === "/") {
+				warnings.push(`workflow config: workspace.worktreesDir must not be the filesystem root (got ${JSON.stringify(raw)}); using "${wsDefaults.worktreesDir}".`);
+				config.workspace.worktreesDir = wsDefaults.worktreesDir;
+			}
+		} else if (!validateRelativeWorktreesDir(raw)) {
+			warnings.push(
+				`workflow config: workspace.worktreesDir must be a relative path without ".." segments, ".", or any ".git" component (got ${JSON.stringify(raw)}); using "${wsDefaults.worktreesDir}".`,
+			);
+			config.workspace.worktreesDir = wsDefaults.worktreesDir;
+		}
+	}
+	{
+		const raw = config.workspace.branchPrefix;
+		if (typeof raw !== "string" || !BRANCH_PREFIX_RE.test(raw) || isUnsafeRef(raw) || raw.endsWith(".lock")) {
+			if (raw !== undefined) {
+				warnings.push(`workflow config: workspace.branchPrefix must be a safe git ref prefix matching ${BRANCH_PREFIX_RE} (max 40 chars) with no "..", "//", leading/trailing "/" or ".", and not ending in ".lock" (got ${JSON.stringify(raw)}); using "${wsDefaults.branchPrefix}".`);
+			}
+			config.workspace.branchPrefix = wsDefaults.branchPrefix;
+		}
+	}
+	{
+		const raw = config.workspace.remote;
+		if (typeof raw !== "string" || !REMOTE_RE.test(raw)) {
+			if (raw !== undefined) {
+				warnings.push(`workflow config: workspace.remote must match ${REMOTE_RE} (no leading "-" flag injection) (got ${JSON.stringify(raw)}); using "${wsDefaults.remote}".`);
+			}
+			config.workspace.remote = wsDefaults.remote;
+		}
+	}
+	if (config.workspace.defaultBranch !== undefined) {
+		const raw = config.workspace.defaultBranch;
+		if (typeof raw !== "string" || !raw.trim() || !REF_RE.test(raw) || isUnsafeRef(raw) || raw.endsWith(".lock")) {
+			warnings.push(`workflow config: workspace.defaultBranch must be a safe git ref (got ${JSON.stringify(raw)}); ignoring it and auto-detecting instead.`);
+			delete config.workspace.defaultBranch;
+		}
+	}
+	if (typeof config.workspace.autoFinalize !== "boolean") {
+		if (config.workspace.autoFinalize !== undefined) {
+			warnings.push(`workflow config: workspace.autoFinalize must be a boolean (got ${JSON.stringify(config.workspace.autoFinalize)}); using ${wsDefaults.autoFinalize}.`);
+		}
+		config.workspace.autoFinalize = wsDefaults.autoFinalize;
+	}
+	if (config.workspace.cleanupOnAbort !== "never" && config.workspace.cleanupOnAbort !== "force") {
+		if (config.workspace.cleanupOnAbort !== undefined) {
+			warnings.push(`workflow config: workspace.cleanupOnAbort must be "never" or "force" (got ${JSON.stringify(config.workspace.cleanupOnAbort)}); using "${wsDefaults.cleanupOnAbort}".`);
+		}
+		config.workspace.cleanupOnAbort = wsDefaults.cleanupOnAbort;
 	}
 
 	config.viewer ??= { ...defaults.viewer };

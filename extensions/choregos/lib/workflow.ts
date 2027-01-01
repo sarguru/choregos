@@ -31,6 +31,13 @@ import {
 } from "./orchestrator.mjs";
 import { isProcessAlive } from "./state-core.mjs";
 import {
+	SAFE_GIT_FLAGS as SAFE_GIT_FLAGS_IMPL,
+	ensureRunWorktree,
+	formatWorkspaceLine as formatWorkspaceLineImpl,
+	resolveWorkCwd as resolveWorkCwdImpl,
+	workspaceDivergenceWarning,
+} from "./worktree.mjs";
+import {
 	createRun,
 	loadState,
 	recordHistory,
@@ -40,9 +47,11 @@ import {
 	writeFileAtomic,
 	type ActiveStepMeta,
 	type RunState,
+	type WorkspaceMeta,
 } from "./state.js";
 
 export interface WorkspaceDiff {
+	/** Stable 5-key shape (asserted by the test suite); must not grow. */
 	isGit: boolean;
 	statusText: string;
 	filesChanged: string[];
@@ -57,16 +66,22 @@ const MAX_DIFF_FILES = 200;
  * Phase 0 security hardening: safe git config overrides prepended to EVERY git
  * invocation that runs against worker-controlled repositories. A malicious
  * `.git/config` must never execute code via fsmonitor hooks, git hooks,
- * external pagers, or external diff drivers.
+ * external pagers, or external diff drivers. Defined once in lib/worktree.mjs
+ * (pure ESM) and re-exported here for backwards compatibility.
  */
-export const SAFE_GIT_FLAGS: readonly string[] = [
-	"-c", "core.fsmonitor=false",
-	"-c", "core.hooksPath=/dev/null",
-	"-c", "core.pager=cat",
-	"-c", "diff.external=",
-];
+export const SAFE_GIT_FLAGS: readonly string[] = SAFE_GIT_FLAGS_IMPL;
 
-export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS): WorkspaceDiff {
+export const formatWorkspaceLine = (workspace: WorkspaceMeta | null | undefined): string | null =>
+	(formatWorkspaceLineImpl as (w: WorkspaceMeta | null | undefined) => string | null)(workspace);
+export const resolveWorkCwd = (state: RunState, fallbackCwd: string): string =>
+	(resolveWorkCwdImpl as (s: RunState, f: string) => string)(state, fallbackCwd);
+
+/**
+ * Collect the workspace diff. `baseRef` defaults to "HEAD"; passing a commit
+ * SHA (the run's `workspace.baseCommit`) also captures changes the worker
+ * already COMMITTED inside its worktree. The 5-key return shape is stable.
+ */
+export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS, baseRef = "HEAD"): WorkspaceDiff {
 	const git = (args: string[]) =>
 		spawnSync("git", [...SAFE_GIT_FLAGS, ...args], { cwd, encoding: "utf8", maxBuffer: 20 * 1024 * 1024 });
 	const inside = git(["rev-parse", "--is-inside-work-tree"]);
@@ -89,10 +104,22 @@ export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS): Wo
 
 	let diff = "";
 	const hasHead = git(["rev-parse", "--verify", "HEAD"]).status === 0;
+	// An explicit baseRef (e.g. the run's workspace.baseCommit) captures worker
+	// commits too; filesChanged then merges `git diff --name-only <baseRef>` with
+	// the porcelain status list so committed, modified AND untracked files all appear.
+	const hasBase = Boolean(baseRef) && baseRef !== "HEAD" && git(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]).status === 0;
 	// NOTE: `git diff` does NOT accept `-unormal` (it exits 129 and yields an
 	// empty diff); only `git status -u<mode>` takes that form. Default unified
 	// context (3) is used for diffs.
-	if (hasHead) {
+	if (hasBase) {
+		diff = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", baseRef]).stdout ?? "";
+		const names = git(["-c", "core.quotepath=false", "diff", "--name-only", baseRef]).stdout ?? "";
+		for (const rawLine of names.split("\n")) {
+			const file = rawLine.trim();
+			if (!file) continue;
+			if (!filesChanged.includes(file)) filesChanged.push(file);
+		}
+	} else if (hasHead) {
 		diff = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]).stdout ?? "";
 	} else {
 		const cached = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached"]).stdout ?? "";
@@ -114,11 +141,27 @@ export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS): Wo
 	return { isGit: true, statusText, filesChanged: cappedChanged, diffText: full, truncated };
 }
 
-async function writeWorkspaceSnapshot(dir: string, cwd: string): Promise<WorkspaceDiff> {
-	const wd = collectWorkspaceDiff(cwd);
+/**
+ * Persist diff.patch + workspace.json for a step. When the run is isolated in a
+ * worktree, `workspaceMeta` supplies the diff base (baseCommit) and enriches
+ * workspace.json with branch/worktree/base metadata.
+ */
+async function writeWorkspaceSnapshot(dir: string, cwd: string, workspaceMeta?: WorkspaceMeta | null): Promise<WorkspaceDiff> {
+	const baseRef = workspaceMeta?.baseCommit || "HEAD";
+	const wd = collectWorkspaceDiff(cwd, MAX_DIFF_CHARS, baseRef);
 	await mkdir(dir, { recursive: true });
 	await writeFile(resolve(dir, "diff.patch"), wd.diffText || "", "utf8");
-	await writeFile(resolve(dir, "workspace.json"), JSON.stringify(wd, null, 2), "utf8");
+	const enriched = workspaceMeta
+		? {
+				...wd,
+				cwd,
+				worktreePath: workspaceMeta.worktreePath,
+				branch: workspaceMeta.branch,
+				baseRef: workspaceMeta.baseRef,
+				baseCommit: workspaceMeta.baseCommit,
+			}
+		: wd;
+	await writeFile(resolve(dir, "workspace.json"), JSON.stringify(enriched, null, 2), "utf8");
 	return wd;
 }
 
@@ -222,6 +265,10 @@ export interface ReviewerRunOptions {
 	summary: string;
 	focus?: string;
 	maxReviews: number;
+	/** Diff base for the reviewer (workspace.baseCommit when isolated). */
+	baseCommit?: string;
+	/** Workspace metadata surfaced to the reviewer prompt. */
+	workspace?: WorkspaceMeta | null;
 	signal?: AbortSignal;
 	onUpdate?: (text: string) => void;
 }
@@ -260,7 +307,7 @@ export async function runReviewer(opts: ReviewerRunOptions): Promise<ReviewerRun
 	const spec = existsSync(opts.specPath)
 		? await readFile(opts.specPath, "utf8")
 		: "(spec file missing)";
-	const wd = collectWorkspaceDiff(opts.cwd);
+	const wd = collectWorkspaceDiff(opts.cwd, MAX_DIFF_CHARS, opts.baseCommit || "HEAD");
 	const prompt = buildReviewerPrompt({
 		task: opts.task,
 		spec,
@@ -271,6 +318,7 @@ export async function runReviewer(opts: ReviewerRunOptions): Promise<ReviewerRun
 		cwd: opts.cwd,
 		reviewRound: opts.reviewNumber,
 		maxReviews: opts.maxReviews,
+		workspace: opts.workspace,
 	});
 	const stepId = `review-c${opts.workerCycle}-${opts.reviewNumber}`;
 	const result: StepResult = await runStep({
@@ -362,7 +410,7 @@ function nextHint(state: RunState, config: WorkflowConfig): string {
 		case "implemented":
 			return `Call workflow_audit to have the auditor verify the implementation against the approved spec.`;
 		case "done":
-			return `Auditor approved. Report the final summary to the user.`;
+			return doneNextHint(state, config);
 		case "blocked":
 			return `Loop limit or failure reached (${state.blockedReason ?? "blocked"}). Report to the user and ask how to proceed; do not loop further.`;
 		case "aborted":
@@ -748,6 +796,39 @@ export async function revisePlan(opts: {
 	};
 }
 
+/**
+ * Post-APPROVE next step: the orchestrator automatically commits with a clear
+ * "why" message, pushes, and opens a DRAFT pull request — no extra confirmation.
+ */
+export function doneNextHint(state: RunState, config: WorkflowConfig): string {
+	const ws = state.workspace ?? null;
+	if (config?.workspace?.autoFinalize === false) {
+		return `Auditor approved. Automatic finalization is disabled (workspace.autoFinalize=false). Report the outcome, files changed, tests and audit summary to the user.`;
+	}
+	if (!ws || ws.isolated !== true || !ws.worktreePath) {
+		const reason = ws?.reason;
+		if (reason === "not_a_git_repo") {
+			return `Auditor approved. The working directory is not a git repository, so there is nothing to commit, push, or open a PR for. Report the final outcome (files changed, tests, audit summary) to the user.`;
+		}
+		if (reason === "unborn_head") {
+			return `Auditor approved. This repository has no commits yet (unborn HEAD), so worktree isolation, commit, push, and the draft PR are all SKIPPED. Report that there is nothing to finalize yet plus the outcome (files changed, tests, audit summary); once an initial commit exists on ${ws?.defaultBranch ?? "main"}, the user can commit/push manually.`;
+		}
+		if (reason === "disabled_by_config") {
+			return `Auditor approved. Workspace isolation is disabled (workspace.mode=inplace). If committing/pushing, ensure you are NOT on the default branch (${ws?.defaultBranch ?? "main"}) and do NOT push directly to it. Report the final outcome (files changed, tests, audit summary) to the user.`;
+		}
+		return `Auditor approved. Report the final outcome (files changed, tests, audit summary) to the user.`;
+	}
+	if (!ws.hasRemote) {
+		return `Auditor approved. Finalize automatically (no confirmation prompt): inside "${ws.worktreePath}", commit with a "why" message via a single-quoted heredoc (no Choregos-Run trailer), then SKIP push/PR because no remote is configured for branch ${ws.branch}. Report the commit SHA, branch, and worktree path.`;
+	}
+	return `Auditor approved. Finalize AUTOMATICALLY now, without asking the user for confirmation:
+1. Verify \`git -C "${ws.worktreePath}" branch --show-current\` equals ${ws.branch} and is NOT the default branch (${ws.prBaseBranch ?? ws.defaultBranch}).
+2. Review \`git -C "${ws.worktreePath}" status --short\`; stage the implementation files (\`git -C "${ws.worktreePath}" add -A\`) and commit via a single-quoted heredoc (\`git -C "${ws.worktreePath}" commit -F - <<'EOF'\`) whose body explains WHY the change is made (motivation/goal), plus key changes and test results. Do NOT add a "Choregos-Run:" trailer (the run id is already in the branch name).
+3. Push: \`git -C "${ws.worktreePath}" push -u ${ws.remoteName ?? "origin"} ${ws.branch}\`.
+4. Open a DRAFT PR: \`cd "${ws.worktreePath}" && gh pr create --draft --base ${ws.prBaseBranch ?? ws.defaultBranch} --head ${ws.branch}\` (check \`gh pr view ${ws.branch} --json url\` first for idempotency). Never run \`gh pr ready\` or merge — marking the draft Ready for Review is the human's job.
+5. KEEP the worktree on disk for follow-up PR-comment edits, then report commit SHA, branch, worktree path, push status and the draft PR URL (or the graceful skip reason: gh missing/unauthenticated).`;
+}
+
 function planNextHintBlocked(state: RunState, config: WorkflowConfig): string {
 	return `Plan revision limit reached (${state.planRevision}/${config.limits.maxPlanRevisions}). Ask the user whether to continue revising (call workflow_revise_plan with force=true) or approve the current plan.`;
 }
@@ -809,6 +890,8 @@ export interface ImplementResult {
 	blocked?: boolean;
 	runDir?: string;
 	state?: RunState;
+	/** Repo-local worktree metadata (null for legacy / non-git runs). */
+	workspace?: WorkspaceMeta | null;
 	workerCycle?: number;
 	workerSummary?: string;
 	workerError?: string;
@@ -828,6 +911,8 @@ export async function implementWorkflow(opts: {
 	cwd: string;
 	runId?: string;
 	feedback?: string;
+	/** Explicit base branch override (only when the user asks for a non-default base). */
+	baseBranch?: string;
 	signal?: AbortSignal;
 	onUpdate?: (text: string) => void;
 }): Promise<ImplementResult> {
@@ -866,6 +951,39 @@ export async function implementWorkflow(opts: {
 	if (hashError) {
 		return { ok: false, runDir, state, error: hashError, nextHint: nextHint(state, opts.config) };
 	}
+	// --- Workspace isolation: dedicated repo-local git worktree on its own branch.
+	// Runs AFTER the integrity checks and BEFORE incrementing workerCycles so a
+	// worktree/base-branch failure never leaks the cycle counter.
+	const wsResult = ensureRunWorktree({
+		config: opts.config,
+		cwd: opts.cwd,
+		runDir,
+		state,
+		baseBranch: opts.baseBranch,
+	}) as { ok: boolean; workspace?: WorkspaceMeta | null; created?: boolean; reused?: boolean; error?: string };
+	if (!wsResult.ok) {
+		return {
+			ok: false,
+			runDir,
+			state,
+			workspace: state.workspace ?? null,
+			error: `Workspace isolation failed: ${wsResult.error}`,
+			nextHint: nextHint(state, opts.config),
+		};
+	}
+	state.workspace = wsResult.workspace ?? state.workspace ?? null;
+	if (wsResult.created) {
+		await recordHistory(
+			runDir,
+			state,
+			"worktree_created",
+			`${state.workspace?.branch ?? "?"} @ ${state.workspace?.worktreePath ?? "?"} (base ${state.workspace?.baseRef ?? "?"})`,
+		);
+	}
+
+	const workCwd = resolveWorkCwd(state, opts.cwd);
+	const baseCommit = state.workspace?.baseCommit;
+
 	const previousPhase = state.phase;
 	const cycle = state.workerCycles + 1;
 	state.workerCycles = cycle;
@@ -884,7 +1002,8 @@ export async function implementWorkflow(opts: {
 		cycle,
 		feedback: opts.feedback,
 		maxReviews,
-		cwd: opts.cwd,
+		cwd: workCwd,
+		workspace: state.workspace,
 	});
 	const timeoutMinutes = opts.config.roles.worker.timeoutMinutes ?? 45;
 	await setActiveStep(runDir, state, {
@@ -905,7 +1024,7 @@ export async function implementWorkflow(opts: {
 		stepDir: workerDir,
 		stepId: `worker-c${cycle}`,
 		windowName: `worker-c${cycle}`,
-		cwd: opts.cwd,
+		cwd: workCwd,
 		prompt,
 		systemPrompt: buildWorkerSystemPrompt(maxReviews),
 		tmuxSession: state.tmuxSession,
@@ -950,13 +1069,15 @@ export async function implementWorkflow(opts: {
 		fallbackReview = true;
 		const fallback = await runReviewer({
 			config: opts.config,
-			cwd: opts.cwd,
+			cwd: workCwd,
 			runDir,
 			tmuxSession: state.tmuxSession,
 			workerCycle: cycle,
 			reviewNumber: 1,
 			task: state.task,
 			specPath,
+			baseCommit,
+			workspace: state.workspace,
 			summary: workerSummary || result.error || "(worker produced no summary)",
 			focus: "Worker did not call request_review itself; this fallback review checks the implementation against the approved spec.",
 			maxReviews,
@@ -979,13 +1100,14 @@ export async function implementWorkflow(opts: {
 		await saveStateUnlessAborted(runDir, histState);
 	}
 
-	const wd = await writeWorkspaceSnapshot(workerDir, opts.cwd);
+	const wd = await writeWorkspaceSnapshot(workerDir, workCwd, state.workspace);
 	const fresh = await loadState(runDir).catch(() => state);
 	if (fresh.phase === "aborted") {
 		return {
 			ok: false,
 			runDir,
 			state: fresh,
+			workspace: state.workspace ?? null,
 			workerCycle: cycle,
 			workerSummary,
 			reviews,
@@ -1004,6 +1126,7 @@ export async function implementWorkflow(opts: {
 			ok: false,
 			runDir,
 			state: fresh,
+			workspace: state.workspace ?? null,
 			workerCycle: cycle,
 			workerSummary,
 			workerError: result.error,
@@ -1034,6 +1157,7 @@ export async function implementWorkflow(opts: {
 		ok: true,
 		runDir,
 		state: fresh,
+		workspace: state.workspace ?? null,
 		workerCycle: cycle,
 		workerSummary,
 		reviews,
@@ -1093,6 +1217,8 @@ export interface AuditResult {
 	maxAuditCycles?: number;
 	auditPath?: string;
 	tmuxWindow?: string;
+	/** Workspace/worktree metadata the orchestrator uses for finalization. */
+	workspace?: WorkspaceMeta | null;
 	error?: string;
 	message?: string;
 	nextHint?: string;
@@ -1124,11 +1250,27 @@ export async function auditWorkflow(opts: {
 	if (hashError) {
 		return { ok: false, runDir, state, error: hashError, nextHint: nextHint(state, opts.config) };
 	}
+	// An isolated run's worktree must still exist: failing here is far clearer
+	// than silently auditing the user's main checkout instead.
+	const workspace = state.workspace ?? null;
+	let workCwd = opts.cwd;
+	if (workspace?.isolated === true && workspace.worktreePath) {
+		if (!existsSync(workspace.worktreePath)) {
+			return {
+				ok: false,
+				runDir,
+				state,
+				workspace,
+				error: `Isolated worktree ${workspace.worktreePath} is missing; cannot audit. Restore it with \`git -C ${workspace.repoRoot ?? "<repo>"} worktree add ${workspace.worktreePath} ${workspace.branch ?? ""}\` or start a new run.`,
+			};
+		}
+		workCwd = resolveWorkCwd(state, opts.cwd);
+	}
 	const spec = await readFile(specPath, "utf8");
 	const workerDir = resolve(runDir, "workers", `cycle-${state.workerCycles}`);
 	const workerSummary = await readFile(resolve(workerDir, "summary.md"), "utf8").catch(() => "");
 	const reviews = await readStoredReviews(resolve(workerDir, "reviews"));
-	const wd = await writeWorkspaceSnapshot(workerDir, opts.cwd);
+	const wd = await writeWorkspaceSnapshot(workerDir, workCwd, workspace);
 	const auditNumber = state.auditCycles + 1;
 	const auditDir = resolve(runDir, "audits", `audit-${auditNumber}`);
 	const prompt = buildAuditorPrompt({
@@ -1138,7 +1280,8 @@ export async function auditWorkflow(opts: {
 		reviewsText: formatReviewsText(reviews),
 		diffText: wd.diffText,
 		filesChanged: wd.filesChanged,
-		cwd: opts.cwd,
+		cwd: workCwd,
+		workspace,
 		auditRound: auditNumber,
 		maxAuditCycles: opts.config.limits.maxAuditCycles,
 		workerCycle: state.workerCycles,
@@ -1166,7 +1309,7 @@ export async function auditWorkflow(opts: {
 		stepDir: auditDir,
 		stepId: `audit-${auditNumber}`,
 		windowName: `audit-${auditNumber}`,
-		cwd: opts.cwd,
+		cwd: workCwd,
 		prompt,
 		schema: AUDITOR_SCHEMA,
 		tmuxSession: state.tmuxSession,
@@ -1237,6 +1380,7 @@ export async function auditWorkflow(opts: {
 		blocked,
 		runDir,
 		state: fresh,
+		workspace,
 		verdict: audit.verdict,
 		summary: audit.summary,
 		specCompliance: audit.spec_compliance,
@@ -1282,6 +1426,10 @@ export async function workflowStatus(opts: {
 		`Worker cycles: ${state.workerCycles} (restarts ${state.workerRestarts}/${opts.config.limits.maxWorkerRestarts}) | Audit cycles: ${state.auditCycles}/${opts.config.limits.maxAuditCycles}${state.lastVerdict ? ` (last verdict: ${state.lastVerdict})` : ""}`,
 		`Run dir: ${runDir}`,
 	];
+	const wsLine = formatWorkspaceLine(state.workspace ?? null);
+	if (wsLine) lines.push(wsLine);
+	const divergence = workspaceDivergenceWarning(state.workspace ?? null);
+	if (divergence) lines.push(divergence);
 	if (state.orchestrator?.tmuxSession) {
 		const orch = state.orchestrator;
 		lines.push(`Orchestrator: ${orch.tmuxSession} (attach: ${formatTmuxAttach(opts.config, orch.tmuxSession)}; pid ${orch.pid}${orch.resumedCount ? `, resumed ${orch.resumedCount}x` : ""})`);
@@ -1315,6 +1463,7 @@ export interface AbortResult {
 	state?: RunState;
 	error?: string;
 	killed?: { tmux: boolean; orchestrator: boolean };
+	worktree?: { removed: boolean; skipped?: boolean; reason?: string; error?: string };
 }
 
 export async function abortWorkflow(opts: {
@@ -1323,6 +1472,8 @@ export async function abortWorkflow(opts: {
 	runId?: string;
 	killTmux?: boolean;
 	killOrchestrator?: boolean;
+	/** Explicit override for this abort: true=force-remove, false=keep, omitted=config policy. */
+	removeWorktree?: boolean;
 }): Promise<AbortResult> {
 	let runDir: string;
 	try {
@@ -1335,9 +1486,10 @@ export async function abortWorkflow(opts: {
 		runDir,
 		killTmux: opts.killTmux !== false,
 		killOrchestrator: opts.killOrchestrator === true,
-	});
+		removeWorktree: opts.removeWorktree,
+	}) as { ok: boolean; error?: string; state?: RunState; killed?: AbortResult["killed"]; worktree?: AbortResult["worktree"] };
 	if (!result.ok) return { ok: false, error: result.error };
-	return { ok: true, runDir, state: result.state, killed: result.killed };
+	return { ok: true, runDir, state: result.state, killed: result.killed, worktree: result.worktree };
 }
 
 /** Recover a run stranded in an active phase after a crash/stall. */

@@ -15,6 +15,7 @@ import {
 	projectRunsDir as projectRunsDirImpl,
 	recordHistory as recordHistoryImpl,
 	recordHistorySafe as recordHistorySafeImpl,
+	projectKeyFor as projectKeyForImpl,
 	runsRoot as runsRootImpl,
 	runDirFor as runDirForImpl,
 	sanitizeTmuxName as sanitizeTmuxNameImpl,
@@ -73,6 +74,45 @@ export interface ActiveStepMeta {
 	tmuxPaneId?: string;
 }
 
+/**
+ * Per-run workspace isolation metadata (persisted in state.json as `workspace`).
+ * `state.cwd` always stays the ORIGINAL project directory so run-dir keying and
+ * orchestrator resume behave exactly as before.
+ */
+export interface WorkspaceMeta {
+	mode: "worktree" | "inplace";
+	isolated: boolean;
+	/** realpath from `git rev-parse --show-toplevel` (worktree mode). */
+	repoRoot?: string;
+	/** e.g. "<repoRoot>/.choregos/worktrees/<runId>". */
+	worktreePath?: string;
+	/** Directory worker/reviewer/auditor steps actually run in. */
+	workCwd?: string;
+	/** Relative path from repoRoot to the original cwd when launched in a subdir. */
+	relSubdir?: string;
+	/** e.g. "choregos/20270101-133015-a1b2-worktree-isolation". */
+	branch?: string;
+	/** Exact ref resolved as start point, e.g. "refs/heads/main". */
+	baseRef?: string;
+	/** 40-char SHA of baseRef at worktree creation. */
+	baseCommit?: string;
+	/** Auto-detected or configured default branch (e.g. "main"). */
+	defaultBranch?: string;
+	/** PR --base target (defaults to defaultBranch). */
+	prBaseBranch?: string;
+	/** Branch checked out in the main repo (null when detached). */
+	mainHeadBranch?: string | null;
+	/** true when the main checkout's HEAD != baseCommit. */
+	mainBranchDiverged?: boolean;
+	/** true if the main checkout had uncommitted changes at worktree creation. */
+	dirtyMain?: boolean;
+	remoteName?: string;
+	hasRemote?: boolean;
+	reason?: "not_a_git_repo" | "unborn_head" | "disabled_by_config";
+	createdAt?: string;
+	removedAt?: string;
+}
+
 export interface RunState {
 	version: 1;
 	runId: string;
@@ -93,12 +133,15 @@ export interface RunState {
 	tmuxSession: string;
 	orchestrator?: OrchestratorMeta | null;
 	activeStep?: ActiveStepMeta | null;
+	/** Workspace isolation metadata (absent for legacy runs). */
+	workspace?: WorkspaceMeta | null;
 	history: HistoryEntry[];
 }
 
 export const nowIso = nowIsoImpl;
 export const sanitizeTmuxName = sanitizeTmuxNameImpl;
 export const expandHome = expandHomeImpl;
+export const projectKeyFor = (cwd: string): string => projectKeyForImpl(cwd);
 export const runsRoot = (cwd: string, config: WorkflowConfig): string => runsRootImpl(cwd, config);
 export const projectRunsDir = (cwd: string, config: WorkflowConfig): string => projectRunsDirImpl(cwd, config);
 export const newRunId = newRunIdImpl;

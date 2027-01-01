@@ -8,7 +8,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { request as nodeRequest } from "node:http";
 import { connect as netConnect } from "node:net";
-import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createViewerServer } from "../web/server.mjs";
 import { discoverWorkflows } from "../web/discovery.mjs";
@@ -470,6 +471,13 @@ test("web/ui.html module script passes node --check (no syntax errors)", async (
 	writeFileSync(file, m[1]);
 	const res = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
 	assert.equal(res.status, 0, `ui.html module script must parse: ${res.stderr}`);
+	// Intentionally removed worktrees must render "(removed)", never "(missing)".
+	const pill = m[1].match(/function workspacePill\([\s\S]*?\n}\/\* |function workspacePill\([\s\S]*?\n\}/);
+	assert.ok(pill, "ui.html must render a workspacePill");
+	const removedIdx = pill[0].indexOf('ws.removedAt');
+	const missingIdx = pill[0].indexOf("ws.exists === false");
+	assert.ok(removedIdx !== -1 && missingIdx !== -1, `workspacePill must handle both states: ${pill[0]}`);
+	assert.ok(removedIdx < missingIdx, "'(removed)' must be checked BEFORE '(missing)'");
 	cleanupDir(dir);
 });
 
@@ -980,4 +988,184 @@ test("discoverWorkflows includes tmuxSocket: choregos in the snapshot", async (t
 	custom.tmux.socket = "custom-sock";
 	const customSnapshot = await discoverWorkflows({ config: custom, inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] } });
 	assert.equal(customSnapshot.tmuxSocket, "custom-sock");
+});
+
+// ---------------------------------------------------------------------------
+// Worktree visibility: discovery summary, /abort removeWorktree forwarding and
+// the untouched /artifact runsDir containment boundary.
+// ---------------------------------------------------------------------------
+
+function spawnGit(cwd, args) {
+	return spawnSync("git", args, { cwd, encoding: "utf8" });
+}
+
+/** Minimal real git repo with an initial commit (default branch main). */
+function makeGitRepoForViewer() {
+	const dir = realpathSync(makeTempDir("wf-web-git-"));
+	spawnGit(dir, ["init", "-q"]);
+	spawnGit(dir, ["config", "user.email", "t@t.t"]);
+	spawnGit(dir, ["config", "user.name", "test"]);
+	writeFileSync(join(dir, "README.md"), "# repo\n");
+	spawnGit(dir, ["add", "-A"]);
+	spawnGit(dir, ["commit", "-qm", "init"]);
+	return dir;
+}
+
+const EMPTY_INVENTORY = { available: false, sessions: [], windows: [], panes: [], clients: [] };
+
+test("discoverWorkflows exposes run.workspace (branch/worktree/isolated/exists)", async (t) => {
+	const wt = await import("../lib/worktree.mjs");
+	const base = makeTempDir("wf-web-wsdisc-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const repo = makeGitRepoForViewer();
+	t.after(() => cleanupDir(repo));
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	const created = wt.ensureRunWorktree({ config, cwd: repo, state: { runId: "run-ws", task: "Workspace visibility" } });
+	assert.equal(created.ok, true, created.error);
+
+	// Isolated run with a live worktree.
+	makeRun(runs, "proj-wsaaaa", "run-ws", { phase: "done", workspace: created.workspace });
+	// Legacy run with no workspace metadata at all.
+	makeRun(runs, "proj-wsaaaa", "run-legacy", { phase: "done" });
+	// Isolated run whose worktree is gone.
+	makeRun(runs, "proj-wsaaaa", "run-gone", {
+		phase: "aborted",
+		workspace: { ...created.workspace, worktreePath: join(base, "does-not-exist"), removedAt: new Date().toISOString() },
+	});
+
+	const snapshot = await discoverWorkflows({ config, inventory: EMPTY_INVENTORY });
+	const byId = new Map(snapshot.runs.map((r) => [r.runId, r]));
+
+	assert.equal(byId.get("run-ws").workspace.isolated, true);
+	assert.equal(byId.get("run-ws").workspace.branch, created.workspace.branch);
+	assert.equal(byId.get("run-ws").workspace.worktreePath, created.workspace.worktreePath);
+	assert.equal(byId.get("run-ws").workspace.exists, true);
+	assert.equal(byId.get("run-ws").workspace.prBaseBranch, "main");
+	assert.equal(byId.get("run-legacy").workspace, null, "legacy runs must expose workspace: null");
+	assert.equal(byId.get("run-gone").workspace.exists, false);
+	// Discovery never spawns git and never traverses worktree contents.
+	assert.ok(!JSON.stringify(snapshot).includes("README.md"));
+});
+
+test("POST /api/workflows/:projectKey/:runId/abort forwards removeWorktree; /artifact stays bounded", async (t) => {
+	const wt = await import("../lib/worktree.mjs");
+	const base = makeTempDir("wf-web-wsabort-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const repo = makeGitRepoForViewer();
+	t.after(() => cleanupDir(repo));
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	// Default policy: keep worktrees.
+	assert.equal(config.workspace.cleanupOnAbort, "never");
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+
+	const mkRun = async (runId) => {
+		const stateMod = await import("../lib/state-core.mjs");
+		const { runDir, state } = await stateMod.createRun(repo, config, "abort via viewer", runId);
+		const created = wt.ensureRunWorktree({ config, cwd: repo, state });
+		assert.equal(created.ok, true, created.error);
+		state.workspace = created.workspace;
+		await stateMod.saveState(runDir, state);
+		writeFileSync(join(runDir, "task.md"), "# Task\n\nhello artifact\n");
+		return { runDir, state, workspace: created.workspace };
+	};
+
+	const keep = await mkRun("run-keep-wt");
+	const force = await mkRun("run-force-wt");
+
+	// (1) Default abort keeps the worktree.
+	const snapshot = await discoverWorkflows({ config, inventory: EMPTY_INVENTORY });
+	const key = snapshot.runs.find((r) => r.runId === "run-keep-wt").projectKey;
+	const res1 = await httpRequest(info.port, `/api/workflows/${encodeURIComponent(key)}/run-keep-wt/abort`, {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: {},
+	});
+	assert.equal(res1.status, 200, res1.body);
+	assert.equal(JSON.parse(res1.body).worktree.removed, false, "default abort must keep the worktree");
+	assert.equal(existsSync(force.workspace.worktreePath), true);
+
+	// (2) removeWorktree: true removes it and is reported back.
+	const res2 = await httpRequest(info.port, `/api/workflows/${encodeURIComponent(key)}/run-force-wt/abort`, {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { removeWorktree: true },
+	});
+	assert.equal(res2.status, 200, res2.body);
+	const body2 = JSON.parse(res2.body);
+	assert.equal(body2.worktree.removed, true);
+	assert.equal(existsSync(force.workspace.worktreePath), false, "worktree must be removed");
+	// The feature branch ref always survives.
+	assert.equal(spawnGit(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${force.workspace.branch}`]).status, 0);
+
+	// (3) /artifact containment is UNCHANGED: repo-local worktrees are unreachable.
+	const esc = await httpRequest(
+		info.port,
+		`/api/workflows/${encodeURIComponent(key)}/run-keep-wt/artifact?path=${encodeURIComponent("../../../.choregos/worktrees")}`,
+	);
+	assert.ok(esc.status === 403 || esc.status === 404, `artifact traversal must be rejected (got ${esc.status})`);
+	const ok = await httpRequest(info.port, `/api/workflows/${encodeURIComponent(key)}/run-keep-wt/artifact?path=task.md`);
+	assert.equal(ok.status, 200);
+	assert.match(JSON.parse(ok.body).content, /hello artifact/);
+
+	// Discovery still reports the kept worktree for the aborted run.
+	const after = await discoverWorkflows({ config, inventory: EMPTY_INVENTORY });
+	const keptRun = after.runs.find((r) => r.runId === "run-keep-wt");
+	assert.equal(keptRun.health, "aborted");
+	assert.equal(keptRun.workspace.exists, true);
+
+	cleanupDir(base);
+});
+
+// ---------------------------------------------------------------------------
+// `choregos ls` renders the worktree/branch sub-line (Scenario 13).
+// ---------------------------------------------------------------------------
+
+test("choregos ls prints the worktree branch line for isolated runs", async () => {
+	const cli = await import("../web/cli.mjs");
+	const config = defaultConfig();
+
+	const lines = cli.formatRunDetails(
+		{
+			runId: "run-ls",
+			reasons: ["worker timed out"],
+			workspace: { isolated: true, branch: "choregos/run-ls-demo", worktreePath: "/repo/.choregos/worktrees/run-ls", exists: true, prBaseBranch: "main" },
+			orchestrator: { tmuxSession: "orch-run-ls" },
+			orchestratorAlive: true,
+		},
+		config,
+	);
+	const text = lines.join("\n");
+	assert.match(text, /worktree: choregos\/run-ls-demo @ \/repo\/\.choregos\/worktrees\/run-ls -> PR base main/);
+	assert.ok(!text.includes("(MISSING)"), "an existing worktree must not be marked MISSING");
+	assert.match(text, /orchestrator: orch-run-ls \(live\)/);
+
+	// A removed worktree wins over a bare "missing" marker.
+	const removedLines = cli.formatRunDetails(
+		{ runId: "run-ls2", workspace: { isolated: true, branch: "choregos/run-ls2-demo", worktreePath: "/repo/.choregos/worktrees/run-ls2", exists: false, removedAt: "2027-01-01T00:00:00.000Z" } },
+		config,
+	);
+	assert.match(removedLines.join("\n"), /\(removed 2027-01-01T00:00:00\.000Z\)/);
+	assert.ok(!removedLines.join("\n").includes("(MISSING)"));
+
+	// Missing worktree, not removed.
+	const missingLines = cli.formatRunDetails(
+		{ runId: "run-ls3", workspace: { isolated: true, branch: "choregos/run-ls3-demo", worktreePath: "/repo/.choregos/worktrees/run-ls3", exists: false } },
+		config,
+	);
+	assert.match(missingLines.join("\n"), /\(MISSING\)/);
+
+	// Non-isolated runs report the in-place reason instead.
+	const inplaceLines = cli.formatRunDetails({ runId: "run-ls4", workspace: { isolated: false, reason: "not_a_git_repo" } }, config);
+	assert.match(inplaceLines.join("\n"), /workspace: in-place \(not_a_git_repo\)/);
 });

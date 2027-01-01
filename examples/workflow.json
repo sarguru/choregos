@@ -77,6 +77,14 @@
     "runsDir": "~/.pi/agent/workflow-runs",
     "defaultMode": "detached"
   },
+  "workspace": {
+    "mode": "worktree",
+    "worktreesDir": ".choregos/worktrees",
+    "branchPrefix": "choregos",
+    "remote": "origin",
+    "autoFinalize": true,
+    "cleanupOnAbort": "never"
+  },
   "viewer": {
     "host": "127.0.0.1",
     "port": 7745,

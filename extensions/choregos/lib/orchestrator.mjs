@@ -17,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { findBinary } from "./config-core.mjs";
+import { removeRunWorktree } from "./worktree.mjs";
 import {
 	isProcessAlive,
 	isSafeRunId,
@@ -362,6 +363,7 @@ export async function resumeOrchestrator({
 		"- approved / changes_requested -> workflow_implement, then workflow_audit",
 		"- implemented -> workflow_audit",
 		"- planning / implementing / auditing -> a step was interrupted; use workflow_recover if needed, then continue",
+		"- done -> the auditor already APPROVED: commit inside the run's worktree with a clear \"why\" message (no Choregos-Run trailer), push the branch, and open a DRAFT pull request against the default branch. Do this automatically without asking me; never mark the PR ready or merge it (that is my job), and keep the worktree on disk.",
 		"",
 		"Never bypass loop limits or approve the plan on my behalf.",
 	];
@@ -537,19 +539,26 @@ export async function recoverRunOnDisk({ config, runDir, forceKillStep = false }
  * (cg-<runId>) but keeps the orchestrator (orch-<runId>) so the user can
  * inspect/continue; killOrchestrator=true terminates both.
  */
-export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrchestrator = false } = {}) {
+export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrchestrator = false, removeWorktree: removeWorktreeFlag } = {}) {
 	if (!runDir || !existsSync(join(runDir, "state.json"))) {
 		return { ok: false, error: `No workflow run found at ${runDir ?? "?"}` };
 	}
 	const state = await loadState(runDir);
-	if (state.phase === "aborted") {
+	// Allow worktree removal on already-aborted runs when explicitly requested.
+	const allowCleanup = state.phase === "aborted" && removeWorktreeFlag === true;
+	if (state.phase === "aborted" && !allowCleanup) {
 		return { ok: true, runDir, state, alreadyAborted: true };
 	}
 	const activeStep = state.activeStep;
-	state.phase = "aborted";
-	state.blockedReason = state.blockedReason ?? "aborted by user";
+	// Re-aborting (only meaningful for the opt-in `removeWorktree` cleanup path) must
+	// NEVER record a second `aborted` history entry.
+	if (!allowCleanup) {
+		state.phase = "aborted";
+		state.blockedReason = state.blockedReason ?? "aborted by user";
+		state.activeStep = null;
+		await recordHistory(runDir, state, "aborted", `by user (killTmux=${killTmux}, killOrchestrator=${killOrchestrator})`);
+	}
 	state.activeStep = null;
-	await recordHistory(runDir, state, "aborted", `by user (killTmux=${killTmux}, killOrchestrator=${killOrchestrator})`);
 	await saveState(runDir, state);
 
 	const killed = { tmux: false, orchestrator: false };
@@ -574,7 +583,37 @@ export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrch
 			}
 		}
 	}
-	return { ok: true, runDir, state, killed };
+
+	// --- Worktree cleanup (opt-in; the git branch ref is always preserved) ---
+	// true -> force, false -> never, omitted -> config.workspace.cleanupOnAbort.
+	const policy =
+		removeWorktreeFlag === true ? "force" : removeWorktreeFlag === false ? "never" : (config?.workspace?.cleanupOnAbort ?? "never");
+	let worktree;
+	try {
+		const removed = removeRunWorktree({ config, state, force: removeWorktreeFlag === true, policy });
+		if (removed.ok) {
+			// Only log/skip when there IS a worktree; no_worktree means nothing to clean.
+			if (removed.reason !== "no_worktree") {
+				worktree = { removed: Boolean(removed.removed), skipped: Boolean(removed.skipped), ...(removed.reason ? { reason: removed.reason } : {}) };
+				await recordHistory(
+					runDir,
+					state,
+					removed.removed ? "worktree_removed" : "worktree_kept",
+					removed.removed ? `${removed.worktreePath} (branch ${state.workspace?.branch ?? "?"} kept)` : `${removed.reason ?? "policy"}: ${state.workspace?.worktreePath ?? "?"}`,
+				);
+				// Persist state after recording worktree_kept so events.jsonl stays consistent.
+				await saveState(runDir, state);
+			}
+		} else {
+			worktree = { removed: false, error: removed.error };
+			await recordHistory(runDir, state, "worktree_kept", `removal failed: ${removed.error}`);
+			// Keep state.json consistent with events.jsonl after a removal failure.
+			await saveState(runDir, state);
+		}
+	} catch (error) {
+		worktree = { removed: false, error: error instanceof Error ? error.message : String(error) };
+	}
+	return { ok: true, runDir, state, killed, ...(worktree ? { worktree } : {}) };
 }
 
 export { orchestratorSessionName, resolvePiBin, orchestratorModel };

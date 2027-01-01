@@ -308,6 +308,29 @@ function attachCommandFor(config, target) {
 	return formatTmuxAttach(config, target);
 }
 
+/**
+ * Sub-lines printed under a run row in `choregos ls` (reasons, worktree/branch,
+ * orchestrator liveness, jump command). Exported for direct testing.
+ */
+export function formatRunDetails(run, config) {
+	const lines = [];
+	for (const reason of run.reasons ?? []) lines.push(`             └─ ${reason}`);
+	if (run.workspace?.isolated && run.workspace.worktreePath) {
+		lines.push(
+			`             worktree: ${run.workspace.branch ?? "?"} @ ${run.workspace.worktreePath}${run.workspace.removedAt ? ` (removed ${run.workspace.removedAt})` : run.workspace.exists ? "" : " (MISSING)"}${run.workspace.prBaseBranch ? ` -> PR base ${run.workspace.prBaseBranch}` : ""}`,
+		);
+	} else if (run.workspace?.reason) {
+		lines.push(`             workspace: in-place (${run.workspace.reason})`);
+	}
+	if (run.orchestrator?.tmuxSession) {
+		lines.push(`             orchestrator: ${run.orchestrator.tmuxSession} (${run.orchestratorAlive ? "live" : "DEAD"})`);
+	}
+	if (run.primaryTmuxTarget) {
+		lines.push(`             jump: ${attachCommandFor(config, run.primaryTmuxTarget)}`);
+	}
+	return lines;
+}
+
 async function cmdLs(argv) {
 	const { flags } = parseFlags(argv, [{ key: "json", flag: "--json", boolean: true }]);
 	const { config } = await loadConfig(process.cwd(), false);
@@ -327,15 +350,7 @@ async function cmdLs(argv) {
 		console.log(
 			`${pad(health, 12)} ${pad(run.phase, 22)} ${pad(run.runId, 22)} ${pad(run.projectKey, 28)} ${run.task.slice(0, 80)}`,
 		);
-		if (run.reasons?.length) {
-			for (const reason of run.reasons) console.log(`             └─ ${reason}`);
-		}
-		if (run.orchestrator?.tmuxSession) {
-			console.log(`             orchestrator: ${run.orchestrator.tmuxSession} (${run.orchestratorAlive ? "live" : "DEAD"})`);
-		}
-		if (run.primaryTmuxTarget) {
-			console.log(`             jump: ${attachCommandFor(config, run.primaryTmuxTarget)}`);
-		}
+		for (const line of formatRunDetails(run, config)) console.log(line);
 	}
 	if (snapshot.unlinkedSessions.length) {
 		console.log("\nUnlinked workflow tmux sessions:");

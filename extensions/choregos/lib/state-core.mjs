@@ -60,11 +60,21 @@ export function runsRoot(cwd, config) {
 	return raw.startsWith("/") ? raw : resolve(cwd, raw);
 }
 
+/**
+ * Per-project key derived from the absolute workspace path (name + sha1 prefix).
+ * Exported so lib/worktree.mjs can namespace external absolute worktree roots
+ * per project without depending on the runs root.
+ */
+export function projectKeyFor(cwd) {
+	const abs = resolve(cwd);
+	const hash = createHash("sha1").update(abs).digest("hex").slice(0, 8);
+	const name = basename(abs).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 40) || "project";
+	return `${name}-${hash}`;
+}
+
 /** Per-project directory under the runs root, derived from the workspace path. */
 export function projectRunsDir(cwd, config) {
-	const hash = createHash("sha1").update(resolve(cwd)).digest("hex").slice(0, 8);
-	const name = basename(resolve(cwd)).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 40) || "project";
-	return resolve(runsRoot(cwd, config), `${name}-${hash}`);
+	return resolve(runsRoot(cwd, config), projectKeyFor(cwd));
 }
 
 export function newRunId() {
