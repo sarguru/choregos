@@ -326,6 +326,10 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 		},
 		tmuxSession: state.tmuxSession ?? null,
 		windows: runWindows,
+		// Repo-local worktree isolation metadata (null for legacy/non-git runs).
+		// `existsSync` only: discovery never spawns git, so worktree contents are
+		// never traversed and the runsDir containment boundary stays intact.
+		workspace: workspaceSummary(state.workspace),
 		stepRelDir: stepInfo?.stepDir ? relative(runDir, stepInfo.stepDir).split("\\").join("/") : null,
 		orchestrator: orch
 			? { ...orch, alive: orchestratorAlive, detail: orchestratorDetail }
@@ -344,6 +348,28 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 		lingeringTmux,
 		primaryTmuxTarget,
 		secondaryTmuxTarget,
+	};
+}
+
+/** Project a persisted WorkspaceMeta into the viewer's compact summary shape. */
+export function workspaceSummary(workspace) {
+	const ws = workspace;
+	if (!ws || typeof ws !== "object") return null;
+	return {
+		mode: ws.mode ?? null,
+		isolated: Boolean(ws.isolated),
+		worktreePath: ws.worktreePath ?? null,
+		workCwd: ws.workCwd ?? null,
+		branch: ws.branch ?? null,
+		baseRef: ws.baseRef ?? null,
+		baseCommit: ws.baseCommit ?? null,
+		defaultBranch: ws.defaultBranch ?? null,
+		prBaseBranch: ws.prBaseBranch ?? null,
+		remoteName: ws.remoteName ?? null,
+		hasRemote: typeof ws.hasRemote === "boolean" ? ws.hasRemote : null,
+		reason: ws.reason ?? null,
+		exists: typeof ws.worktreePath === "string" ? existsSync(ws.worktreePath) : false,
+		removedAt: ws.removedAt ?? null,
 	};
 }
 

@@ -29,9 +29,10 @@ Every role is a `kind` + `model` entry in `workflow.json`. `kind` is `agy` (head
 
 1. `workflow_start` -> planner -> plan v1 (spec, implementation steps, testing scenarios).
 2. **Human approval loop**: the orchestrator presents the plan and waits for 👍 or feedback. Feedback -> `workflow_revise_plan`; explicit approval -> `workflow_approve_plan` (locks `spec.md` with a sha256 that is re-verified before every worker/reviewer/auditor run).
-3. `workflow_implement` -> worker implements in tmux; calls `request_review`; a fresh-context reviewer reviews; worker fixes within its review budget. If the worker never requested a review, one fallback review is run automatically.
-4. `workflow_audit` -> auditor returns APPROVE (done) or REJECT with required changes.
+3. `workflow_implement` -> worker implements in tmux **inside a dedicated repo-local git worktree** on branch `choregos/<runId>-<slug>`; calls `request_review`; a fresh-context reviewer reviews; worker fixes within its review budget. If the worker never requested a review, one fallback review is run automatically.
+4. `workflow_audit` -> auditor (in the same worktree) returns APPROVE (done) or REJECT with required changes.
 5. REJECT -> `workflow_implement` with feedback -> `workflow_audit` again, until approval or a loop limit is reached (then the run is marked `blocked` and escalated to the user).
+6. APPROVE -> **automatic finalization**: the orchestrator commits inside the worktree with a message explaining *why* (motivation/goal; never a `Choregos-Run:` trailer), pushes the branch and opens a **draft** PR (`gh pr create --draft`) against the default branch. Marking it Ready for Review — and merging — stays the human's job, and the worktree is kept for follow-up PR edits.
 
 **Trivial-task bypass**: for genuinely trivial tasks (typo, one-line fix, small doc tweak) the orchestrator may handle the task directly instead of starting a full run.
 
@@ -53,7 +54,25 @@ Artifacts per run: `state.json`, `events.jsonl`, `task.md`, `plan.md`, `spec.md`
 
 - `workflow_recover` / **Recover Active Step** in the viewer: rolls a stranded run back from `planning`/`implementing`/`auditing` to the correct preceding phase (optionally force-killing a hung step first).
 - `workflow_resume` / `choregos resume <runId>` / **Resume Orchestrator** in the viewer: revives a dead orchestrator in place (`tmux respawn-pane`, same pi session id) or in a fresh session (`orch-<runId>-rN`).
-- `workflow_abort` kills the run; default scope kills the subagent session `cg-<runId>` and keeps `orch-<runId>` open (opt-in checkbox / `killOrchestrator: true` kills both).
+- `workflow_abort` kills the run; default scope kills the subagent session `cg-<runId>` and keeps `orch-<runId>` open (opt-in checkbox / `killOrchestrator: true` kills both). `remove_worktree: true` (tool param, viewer checkbox, or `POST …/abort {"removeWorktree": true}`) also removes the run's worktree; the branch ref is always preserved.
+
+## Worktree isolation & draft-PR finalization (`workspace`, global-only)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mode` | `"worktree"` | `"inplace"` disables worktree isolation. |
+| `worktreesDir` | `".choregos/worktrees"` | Repo-local root for per-run worktrees; absolute/`~` roots are namespaced per project. Relative `..`, `.` and any `.git` component are rejected. |
+| `branchPrefix` | `"choregos"` | Branch prefix for `choregos/<runId>-<slug>`. |
+| `remote` | `"origin"` | Remote for base resolution + push (leading `-` rejected). |
+| `defaultBranch` | auto | Explicit default branch; otherwise remote HEAD, else `main`/`master`. |
+| `autoFinalize` | `true` | Commit + push + open a **draft** PR after audit APPROVE. |
+| `cleanupOnAbort` | `"never"` | `"force"` removes worktrees on abort (branch kept). |
+
+- Base resolution is entirely local (zero network fetch): a stale local default branch yields to `refs/remotes/<remote>/<default>`, while a local default ahead of the remote-tracking ref wins. An explicit `base_branch` on `workflow_implement` overrides it (fail-fast when it resolves to nothing).
+- `.choregos/` is added to the repo's local `.git/info/exclude` (via `git rev-parse --git-path info/exclude`, so linked worktrees work too). A tracked `.gitignore` is never edited, and the write is idempotent.
+- `workflow_status`, `choregos ls` and Theatron surface the worktree path, branch, base ref/commit and PR base.
+- Graceful degradation: non-git repo, unborn `HEAD`, `mode: "inplace"`, no remote, or missing/unauthenticated `gh` complete the run and report clearly instead of crashing.
+- Caveats: **never `git clean -fdx` while worktrees are active**; tools that ignore git exclude rules traverse `.choregos/worktrees/`; `git worktree add` checks out tracked files only, so gitignored dependencies must be installed inside the worktree. Worktrees are kept after the PR opens; a stale-worktree sweeper is deferred future work (clean up with `workflow_abort` + `remove_worktree: true`).
 
 ## Theatron — web viewer (`choregos ui`)
 
@@ -86,10 +105,11 @@ Worker-only (registered when `PI_WORKFLOW_ROLE=worker`): `request_review`.
 - `lib/config-core.mjs` / `lib/config.ts` — config defaults, validation, merging (global `~/.pi/agent/workflow.json`; project `.pi/workflow.json` only when explicitly trusted, and global-only keys — `agyBin`, `piBin`, `tmuxBin`, `sandbox`, `workspace`, `tmux.socket` — are never accepted from a project config).
 - `lib/state-core.mjs` / `lib/state.ts` — persisted run state, phases (incl. `initializing`), orchestrator/active-step metadata, safe run IDs.
 - `lib/tmux.mjs` — shared tmux controller (inventory, tagging, capture, terminal jump, process-group kills).
-- `lib/orchestrator.mjs` — detached orchestrator spawn/resume + on-disk recover/abort (shared by extension, CLI and viewer).
+- `lib/orchestrator.mjs` — detached orchestrator spawn/resume + on-disk recover/abort (shared by extension, CLI and viewer) incl. opt-in worktree cleanup.
+- `lib/worktree.mjs` — pure-ESM repo-local git worktree manager: `SAFE_GIT_FLAGS`, worktrees dir resolution, branch naming/collision suffixing, default-branch + `baseRef`/`baseCommit` resolution, `.git/info/exclude` handling, creation/re-attach (`ensureRunWorktree`) and containment-guarded removal (`removeRunWorktree`).
 - `lib/runner.ts` — invokes agy/pi agents headless in tmux windows (or directly), live `agy --output-format stream-json`, timeouts, abort, output parsing.
 - `lib/prompts.ts` — planner/auditor JSON schemas, prompt builders, plan/audit rendering, strict review parsing.
-- `lib/workflow.ts` — high-level state machine: start/revise/approve/implement/audit/status/recover/abort.
+- `lib/workflow.ts` — high-level state machine: start/revise/approve/implement/audit/status/recover/abort, worktree-scoped worker/reviewer/auditor cwd, `collectWorkspaceDiff(cwd, maxChars, baseRef)` and post-APPROVE finalization hints.
 - `lib/streamfmt.mjs` — human-readable live progress formatter shown in the tmux windows.
 - `web/cli.mjs`, `web/discovery.mjs`, `web/server.mjs`, `web/ui.html` — unified `choregos` launcher, machine-wide discovery, HTTP+SSE Theatron server, triage dashboard.
 - `bin/choregos` — shell entry point (symlinked at `~/.pi/agent/bin/choregos`).
@@ -113,11 +133,13 @@ Worker-only (registered when `PI_WORKFLOW_ROLE=worker`): `request_review`.
   "limits": { "maxPlanRevisions": 8, "maxWorkerReviewCycles": 3, "maxAuditCycles": 3, "maxWorkerRestarts": 2 },
   "tmux": { "enabled": true, "sessionPrefix": "cg", "orchestratorPrefix": "orch", "remainOnExit": false },
   "workflow": { "runsDir": "~/.pi/agent/workflow-runs", "defaultMode": "detached" },
+  "workspace": { "mode": "worktree", "worktreesDir": ".choregos/worktrees", "branchPrefix": "choregos",
+                 "remote": "origin", "autoFinalize": true, "cleanupOnAbort": "never" },
   "viewer": { "host": "127.0.0.1", "port": 7745, "stallThresholdSeconds": 180, "terminal": "auto" }
 }
 ```
 
-Optional project overrides in `<repo>/.pi/workflow.json` are loaded only when the project is explicitly trusted, and **never** allow overriding `agyBin`/`piBin`/`tmuxBin` (global config only).
+Optional project overrides in `<repo>/.pi/workflow.json` are loaded only when the project is explicitly trusted, and **never** allow overriding `agyBin`/`piBin`/`tmuxBin`, `sandbox`, or `workspace` (global config only).
 
 Notes:
 - agy headless cannot prompt for tool permissions; planner/auditor settings allow `read_file(*)` (read-only research + shell commands). Do not add write permissions for planner/auditor if you want them read-only.
@@ -131,4 +153,4 @@ Zero-dependency suite under `test/` (node:test + node:assert, jiti loader for `.
 cd ~/.pi/agent/extensions/choregos && node --test
 ```
 
-Covers strict verdict parsing, run-ID traversal safety, config hardening, spec-hash integrity, runner fail-fast/streaming, step recovery, abort scope/race safety, detached orchestrator launch/survival/resume against an isolated tmux server, discovery classification, and viewer security (localhost CSRF/Host/traversal guards + non-localhost token auth).
+Covers strict verdict parsing, run-ID traversal safety, config hardening (incl. `workspace` validation), spec-hash integrity, runner fail-fast/streaming, step recovery, abort scope/race safety, repo-local worktree isolation (default-branch basing, `.git/info/exclude` idempotency, parallel runs, re-attach, malicious hook/fsmonitor blocking, removal containment), `collectWorkspaceDiff(baseRef)`, detached orchestrator launch/survival/resume against an isolated tmux server, discovery classification, and viewer security (localhost CSRF/Host/traversal guards + non-localhost token auth).

@@ -588,11 +588,14 @@ export function createViewerServer(options = {}) {
 					return result.ok ? sendJson(res, 200, result) : sendJson(res, 409, result);
 				}
 				// abort: defaults kill the subagent tmux session, keep the orchestrator.
+				// removeWorktree: true forces worktree removal for THIS abort only
+				// (the /artifact and /api/tmux/kill runsDir containment is unchanged).
 				const result = await abortRunOnDisk({
 					config,
 					runDir,
 					killTmux: body.killTmux !== false,
 					killOrchestrator: body.killOrchestrator === true,
+					removeWorktree: body.removeWorktree === true ? true : body.removeWorktree === false ? false : undefined,
 				});
 				return result.ok ? sendJson(res, 200, result) : sendJson(res, 404, result);
 			}

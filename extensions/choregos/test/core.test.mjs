@@ -314,6 +314,41 @@ test("collectWorkspaceDiff: real git repo with tracked edits and untracked files
 	cleanupDir(cwd);
 });
 
+test("collectWorkspaceDiff(baseRef) captures worker commits plus uncommitted edits; non-git shape unchanged", async () => {
+	const cwd = makeTempDir("wf-git-base-");
+	const git = (args) => spawnSync("git", args, { cwd, encoding: "utf8" });
+	git(["init", "-q"]);
+	git(["config", "user.email", "t@t.t"]);
+	git(["config", "user.name", "test"]);
+	await writeFile(join(cwd, "base.txt"), "base\n");
+	git(["add", "."]);
+	git(["commit", "-qm", "init"]);
+	const baseCommit = git(["rev-parse", "HEAD"]).stdout.trim();
+
+	// Worker commits one file, then edits another without committing.
+	await writeFile(join(cwd, "committed.txt"), "one\n");
+	git(["add", "."]);
+	git(["commit", "-qm", "worker commit"]);
+	await writeFile(join(cwd, "uncommitted.txt"), "two\n");
+
+	const { collectWorkspaceDiff } = await loadTs("lib/workflow.ts");
+	const diff = collectWorkspaceDiff(cwd, undefined, baseCommit);
+	assert.equal(diff.isGit, true);
+	assert.ok(diff.filesChanged.includes("committed.txt"), "a committed file must appear via `git diff --name-only <baseRef>`");
+	assert.ok(diff.filesChanged.includes("uncommitted.txt"), "an uncommitted file must appear via git status");
+	assert.ok(diff.diffText.includes("committed.txt") && diff.diffText.includes("uncommitted.txt"), "diffText must cover both");
+
+	// Default baseRef="HEAD" still sees only the uncommitted file.
+	const headDiff = collectWorkspaceDiff(cwd);
+	assert.ok(headDiff.filesChanged.includes("uncommitted.txt"));
+
+	// The non-git contract keeps its EXACT 5-key shape.
+	const plain = makeTempDir("wf-plain-");
+	assert.deepEqual(collectWorkspaceDiff(plain), { isGit: false, statusText: "", filesChanged: [], diffText: "", truncated: false });
+	cleanupDir(cwd);
+	cleanupDir(plain);
+});
+
 test("sendToPane: text+Enter uses two separate send-keys invocations", async () => {
 	const dir = makeTempDir("wf-fakex-");
 	const logPath = join(dir, "tmux.log");
@@ -561,10 +596,23 @@ test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot overr
 		assert.ok(GLOBAL_ONLY_KEYS.includes(key), `GLOBAL_ONLY_KEYS must include ${key}`);
 	}
 
-	// Global sandbox/workspace objects deep-merge cleanly (object-valued keys).
-	const merged = mergeConfig(defaultConfig(), { sandbox: { enabled: true }, workspace: { mode: "worktree" } });
+	// Global sandbox/workspace objects deep-merge cleanly over the defaults
+	// WITHOUT mutating the base config.
+	const baseDefaults = defaultConfig();
+	assert.deepEqual(baseDefaults.workspace, {
+		mode: "worktree",
+		worktreesDir: ".choregos/worktrees",
+		branchPrefix: "choregos",
+		remote: "origin",
+		autoFinalize: true,
+		cleanupOnAbort: "never",
+	});
+	const merged = mergeConfig(baseDefaults, { sandbox: { enabled: true }, workspace: { mode: "inplace", remote: "upstream" } });
 	assert.deepEqual(merged.sandbox, { enabled: true });
-	assert.deepEqual(merged.workspace, { mode: "worktree" });
+	assert.equal(merged.workspace.mode, "inplace");
+	assert.equal(merged.workspace.remote, "upstream", "patched workspace.remote overrides the default");
+	assert.equal(merged.workspace.worktreesDir, ".choregos/worktrees", "untouched workspace keys keep their defaults");
+	assert.equal(baseDefaults.workspace.mode, "worktree", "mergeConfig must not mutate the base config");
 
 	// Invalid tmux.socket values revert to "choregos" with warnings.
 	for (const bad of ["../bad", "-flag", "has space", 42]) {
@@ -587,7 +635,7 @@ test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot overr
 			piBin: "/tmp/evil-pi",
 			tmuxBin: "/tmp/evil-tmux",
 			sandbox: { enabled: false },
-			workspace: { isolate: false },
+			workspace: { mode: "inplace", worktreesDir: "../evil", remote: "-evil" },
 			tmux: { socket: "default" },
 			limits: { maxAuditCycles: 9 },
 		}),
@@ -598,12 +646,93 @@ test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot overr
 	assert.notEqual(trusted.config.piBin, "/tmp/evil-pi");
 	assert.notEqual(trusted.config.tmuxBin, "/tmp/evil-tmux");
 	assert.equal(trusted.config.sandbox, undefined, "project sandbox override must be ignored");
-	assert.equal(trusted.config.workspace, undefined, "project workspace override must be ignored");
+	// A trusted project config can NEVER weaken workspace isolation: the defaults
+	// survive untouched even though the project tried to override them.
+	assert.deepEqual(trusted.config.workspace, baseDefaults.workspace, "project workspace override must be ignored");
 	assert.equal(trusted.config.tmux.socket, "choregos", "project tmux.socket override must be ignored");
 	assert.equal(trusted.config.limits.maxAuditCycles, 9);
 	const joined = trusted.warnings.join("; ");
 	assert.ok(/global-only override/i.test(joined) && /sandbox/.test(joined) && /workspace/.test(joined), `warnings must name sandbox/workspace: ${joined}`);
 	assert.ok(/tmux\.socket/.test(joined), `warnings must name tmux.socket: ${joined}`);
+	cleanupDir(cwd);
+});
+
+test("validateConfig repairs every invalid workspace field with warnings", async () => {
+	const { defaultConfig, validateConfig } = await import("../lib/config-core.mjs");
+	const cases = [
+		["mode", "clean", "worktree"],
+		["mode", 42, "worktree"],
+		["worktreesDir", "../escape", ".choregos/worktrees"],
+		["worktreesDir", "a/../../b", ".choregos/worktrees"],
+		["worktreesDir", ".", ".choregos/worktrees"],
+		["worktreesDir", "", ".choregos/worktrees"],
+		["worktreesDir", ".git/wt", ".choregos/worktrees"],
+		["worktreesDir", "wt/.git", ".choregos/worktrees"],
+		["worktreesDir", "/", ".choregos/worktrees"],
+		["branchPrefix", "../evil", "choregos"],
+		["branchPrefix", "bad//prefix", "choregos"],
+		["branchPrefix", "/leading", "choregos"],
+		["branchPrefix", "trailing/", "choregos"],
+		["branchPrefix", "ends.with.dot.", "choregos"],
+		["branchPrefix", "a.lock", "choregos"],
+		["branchPrefix", "-flag", "choregos"],
+		["remote", "-evil", "origin"],
+		["remote", "with space", "origin"],
+		["remote", "a/b", "origin"],
+		["autoFinalize", "yes", true],
+		["cleanupOnAbort", "clean", "never"],
+		["cleanupOnAbort", 7, "never"],
+	];
+	for (const [key, bad, expected] of cases) {
+		const config = defaultConfig();
+		config.workspace[key] = bad;
+		const warnings = [];
+		validateConfig(config, warnings);
+		assert.equal(config.workspace[key], expected, `workspace.${key}=${JSON.stringify(bad)} must revert to ${JSON.stringify(expected)}`);
+		assert.ok(
+			warnings.some((w) => w.includes(`workspace.${key}`)),
+			`warning must name workspace.${key} for ${JSON.stringify(bad)}: ${JSON.stringify(warnings)}`,
+		);
+	}
+
+	// Valid values survive untouched, and defaultBranch is optional.
+	const good = defaultConfig();
+	Object.assign(good.workspace, {
+		mode: "inplace",
+		worktreesDir: "my-worktrees",
+		branchPrefix: "acme/agent",
+		remote: "upstream-2",
+		defaultBranch: "release/1.0",
+		autoFinalize: false,
+		cleanupOnAbort: "force",
+	});
+	const okWarnings = [];
+	validateConfig(good, okWarnings);
+	assert.deepEqual(good.workspace, good.workspace);
+	assert.equal(okWarnings.filter((w) => /workspace\./.test(w)).length, 0, `valid workspace values must not warn: ${JSON.stringify(okWarnings)}`);
+	assert.equal(good.workspace.defaultBranch, "release/1.0");
+
+	// An invalid defaultBranch is DELETED (auto-detect) with a warning.
+	const badDefault = defaultConfig();
+	badDefault.workspace.defaultBranch = "../evil";
+	const warn2 = [];
+	validateConfig(badDefault, warn2);
+	assert.equal(badDefault.workspace.defaultBranch, undefined, "invalid workspace.defaultBranch must be deleted");
+	assert.ok(warn2.some((w) => /workspace\.defaultBranch/.test(w)));
+});
+
+test("loadConfig strips hostile project workspace overrides even for trusted projects", async () => {
+	const { defaultConfig, loadConfig } = await import("../lib/config-core.mjs");
+	const cwd = makeTempDir("wf-ws-trust-");
+	await mkdir(join(cwd, ".pi"), { recursive: true });
+	await writeFile(
+		join(cwd, ".pi", "workflow.json"),
+		JSON.stringify({ workspace: { mode: "inplace", worktreesDir: "../evil", remote: "-evil", cleanupOnAbort: "force" } }),
+		"utf8",
+	);
+	const { config, warnings } = await loadConfig(cwd, true);
+	assert.deepEqual(config.workspace, defaultConfig().workspace, "trusted project workspace overrides must be ignored entirely");
+	assert.ok(warnings.some((w) => /workspace/.test(w)), `warnings must name workspace: ${JSON.stringify(warnings)}`);
 	cleanupDir(cwd);
 });
 

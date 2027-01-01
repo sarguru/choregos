@@ -29,10 +29,12 @@ import {
 	abortWorkflow,
 	approvePlan,
 	auditWorkflow,
+	formatWorkspaceLine,
 	implementWorkflow,
 	recoverWorkflow,
-	resumeWorkflowOrchestrator,
 	resolveStartRunId,
+	resolveWorkCwd,
+	resumeWorkflowOrchestrator,
 	revisePlan,
 	runReviewer,
 	startWorkflow,
@@ -148,7 +150,8 @@ function registerWorkerRole(pi: ExtensionAPI): void {
 			const specPath = resolve(runDir, "spec.md");
 			const result = await runReviewer({
 				config,
-				cwd: ctx.cwd,
+				// Isolated runs review the worktree copy, not the main checkout.
+				cwd: resolveWorkCwd(state, ctx.cwd),
 				runDir,
 				tmuxSession,
 				workerCycle: cycle,
@@ -158,6 +161,8 @@ function registerWorkerRole(pi: ExtensionAPI): void {
 				summary: params.summary,
 				focus: params.focus,
 				maxReviews,
+				baseCommit: state.workspace?.baseCommit,
+				workspace: state.workspace,
 				signal,
 				onUpdate: updateReporter(onUpdate),
 			});
@@ -491,6 +496,7 @@ NEXT STEP: Present the revised plan to the user and ask whether it's approved (
 			"After workflow_approve_plan, call workflow_implement, then workflow_audit.",
 			"If workflow_audit returns REJECT and not blocked, call workflow_implement with the auditor's required_changes as feedback, then workflow_audit again.",
 			"If workflow_implement or workflow_audit reports blocked / limit reached, stop and report to the user; do not keep looping.",
+			"Workers always implement inside a dedicated repo-local git worktree on branch choregos/<runId>-<slug>; the main checkout stays clean. Only pass base_branch when the user explicitly asks to build on a non-default branch.",
 		],
 		parameters: Type.Object({
 			feedback: Type.Optional(
@@ -500,6 +506,12 @@ NEXT STEP: Present the revised plan to the user and ask whether it's approved (
 				}),
 			),
 			run_id: runIdParam,
+			base_branch: Type.Optional(
+				Type.String({
+					description:
+						"Optional explicit base branch/ref for the run's git worktree. Only use it when the user explicitly asks to build on a non-default branch; by default worktrees always start from the repo's default branch.",
+				}),
+			),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -509,9 +521,15 @@ NEXT STEP: Present the revised plan to the user and ask whether it's approved (
 				cwd: ctx.cwd,
 				runId: resolveRunId(params.run_id),
 				feedback: params.feedback,
+				baseBranch: params.base_branch,
 				signal,
 				onUpdate: updateReporter(onUpdate),
 			});
+			const workspace = result.workspace ?? result.state?.workspace ?? null;
+			const workspaceLine = formatWorkspaceLine(workspace);
+			const divergenceNote = workspace?.isolated && (workspace.mainBranchDiverged || workspace.dirtyMain)
+				? `\n‚ö†Ô∏è Main checkout differs from the run base${workspace.mainHeadBranch ? ` (on \`${workspace.mainHeadBranch}\`)` : ""}${workspace.dirtyMain ? "; it also has uncommitted changes" : ""}. The worktree starts from \`${workspace.baseRef ?? workspace.defaultBranch}\`; pass base_branch to workflow_implement if this run must build on the user's current branch.`
+				: "";
 			const details = {
 				ok: result.ok,
 				blocked: result.blocked ?? false,
@@ -523,6 +541,7 @@ NEXT STEP: Present the revised plan to the user and ask whether it's approved (
 				filesChanged: result.filesChanged,
 				diffPath: result.diffPath,
 				tmuxWindows: result.tmuxWindows,
+				...(workspace ? { workspace } : {}),
 				...(result.error ? { error: result.error } : {}),
 			};
 			if (result.blocked) {
@@ -537,7 +556,7 @@ NEXT STEP: Present the revised plan to the user and ask whether it's approved (
 					content: [
 						{
 							type: "text",
-							text: `workflow_implement failed in worker cycle ${result.workerCycle ?? "?"}: ${result.error}
+							text: `workflow_implement failed in worker cycle ${result.workerCycle ?? "?"}: ${result.error}${workspaceLine ? `\n${workspaceLine}` : ""}
 ${result.workerSummary ? `\nPartial worker summary:\n${result.workerSummary.slice(0, 4000)}\n` : ""}Reviews:
 ${reviewsText}
 Worker logs: ${result.workerDir ?? "?"}
@@ -550,7 +569,7 @@ ${result.nextHint ?? ""}`,
 			const reviewsText = formatReviewList(result.reviews ?? []);
 			const text = `Worker cycle ${result.workerCycle} finished (run ${result.state?.runId})${result.fallbackReview ? " ‚Äî worker did not request review itself, so a fallback fresh-context review was run." : ""}.
 tmux session: ${result.state?.tmuxSession} (attach: ${formatTmuxAttach(config, result.state?.tmuxSession ?? "")})
-Changed files: ${result.filesChanged?.length ? result.filesChanged.join(", ") : "(none detected)"}
+${workspaceLine ? `${workspaceLine}${divergenceNote}\n` : ""}Changed files: ${result.filesChanged?.length ? result.filesChanged.join(", ") : "(none detected)"}
 Diff: ${result.diffPath}
 
 ### Worker summary
@@ -573,7 +592,10 @@ NEXT: Call workflow_audit to have the auditor independently verify spec complian
 		promptSnippet: "Audit the implementation against the approved spec with the senior auditor model",
 		promptGuidelines: [
 			"Call workflow_audit after workflow_implement. If it returns REJECT and not blocked, call workflow_implement with the required_changes, then workflow_audit again.",
-			"Stop and report to the user when workflow_audit returns APPROVE or blocked.",
+			"When workflow_audit returns APPROVE you MUST finalize automatically and immediately, without asking the user for confirmation: commit inside the run's worktree with a message explaining WHY (motivation/goal ‚Äî never a Choregos-Run trailer), push the branch, then open a DRAFT pull request with `gh pr create --draft --base <prBaseBranch>`.",
+			"Never run `gh pr ready` or merge: marking the draft Ready for Review is always the human's job. Keep the worktree on disk so follow-up PR comments can be implemented there.",
+			"If the repo is not a git repo, has no remote, or gh is missing/unauthenticated, skip the affected step and report clearly instead of failing.",
+			"Stop and report to the user when workflow_audit returns blocked / a loop limit is reached.",
 		],
 		parameters: Type.Object({
 			run_id: runIdParam,
@@ -588,6 +610,8 @@ NEXT: Call workflow_audit to have the auditor independently verify spec complian
 				signal,
 				onUpdate: updateReporter(onUpdate),
 			});
+			const workspace = result.workspace ?? result.state?.workspace ?? null;
+			const workspaceLine = formatWorkspaceLine(workspace);
 			const details = {
 				ok: result.ok,
 				blocked: result.blocked ?? false,
@@ -597,6 +621,7 @@ NEXT: Call workflow_audit to have the auditor independently verify spec complian
 				verdict: result.verdict,
 				auditCycles: result.auditCycles,
 				auditPath: result.auditPath,
+				...(workspace ? { workspace } : {}),
 				...(result.error ? { error: result.error } : {}),
 			};
 			if (!result.ok) {
@@ -612,7 +637,7 @@ NEXT: Call workflow_audit to have the auditor independently verify spec complian
 			const required = (result.requiredChanges ?? []).map((r) => `- ${r}`).join("\n");
 			let nextStep: string;
 			if (result.verdict === "APPROVE") {
-				nextStep = `Auditor APPROVED the implementation. The workflow is done. Report the final outcome (what changed, tests, audit summary) to the user.`;
+				nextStep = result.nextHint ?? `Auditor APPROVED the implementation. Report the final outcome (what changed, tests, audit summary) to the user.`;
 			} else if (result.blocked) {
 				nextStep = `${result.message ?? "Audit loop limit reached."}\nAsk the user how to proceed (e.g. accept as-is, adjust scope, or start a new run). Do NOT call workflow_implement or workflow_audit again unless the user explicitly asks.`;
 			} else {
@@ -624,7 +649,7 @@ ${result.summary ?? ""}
 
 ${compliance ? `## Spec compliance\n${compliance}\n` : ""}${quality ? `## Quality issues\n${quality}\n` : ""}${required ? `## Required changes\n${required}\n` : ""}
 Audit report: ${result.auditPath}
-
+${workspaceLine ? `\n${workspaceLine}\n` : ""}
 ${nextStep}`;
 			return { content: [{ type: "text", text: clip(text) }], details };
 		},
@@ -663,6 +688,12 @@ ${nextStep}`;
 			run_id: runIdParam,
 			keep_tmux: Type.Optional(Type.Boolean({ description: "Keep the subagent tmux session alive for inspection." })),
 			kill_orchestrator: Type.Optional(Type.Boolean({ description: "Also kill the detached orchestrator tmux session (orch-<runId>)." })),
+			remove_worktree: Type.Optional(
+				Type.Boolean({
+					description:
+						"Also remove this run's git worktree (overrides workspace.cleanupOnAbort for this call). The feature branch ref is always kept.",
+				}),
+			),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -673,17 +704,28 @@ ${nextStep}`;
 				runId: resolveRunId(params.run_id),
 				killTmux: !params.keep_tmux,
 				killOrchestrator: params.kill_orchestrator === true,
+				removeWorktree:
+					params.remove_worktree === undefined ? undefined : params.remove_worktree === true,
 			});
+			const worktreeNote = !result.ok || !result.worktree
+				? ""
+				: result.worktree.reason === "no_worktree"
+					? ""  // No worktree existed; don't report anything.
+				: result.worktree.error
+					? ` Worktree kept (removal failed: ${result.worktree.error}).`
+					: result.worktree.removed
+						? ` Run worktree removed (feature branch ref kept).`
+						: " Worktree kept on disk.";
 			return {
 				content: [
 					{
 						type: "text",
 						text: result.ok
-							? `Workflow run ${result.state?.runId} aborted.${params.keep_tmux ? " subagent tmux session kept." : " subagent tmux session killed."}${params.kill_orchestrator ? " Orchestrator killed." : " Orchestrator session kept (kill_orchestrator=true to kill it)."}`
+							? `Workflow run ${result.state?.runId} aborted.${params.keep_tmux ? " subagent tmux session kept." : " subagent tmux session killed."}${params.kill_orchestrator ? " Orchestrator killed." : " Orchestrator session kept (kill_orchestrator=true to kill it)."}${worktreeNote}`
 							: `workflow_abort failed: ${result.error}`,
 					},
 				],
-				details: { ok: result.ok, runId: result.state?.runId, phase: result.state?.phase },
+				details: { ok: result.ok, runId: result.state?.runId, phase: result.state?.phase, ...(result.worktree ? { worktree: result.worktree } : {}) },
 			};
 		},
 	});

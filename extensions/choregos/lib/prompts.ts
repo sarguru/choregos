@@ -171,6 +171,43 @@ export function buildWorkerSystemPrompt(maxReviews: number): string {
 - Do not modify the approved spec file and do not ask for human input.`;
 }
 
+/** Prompt-facing view of RunState.workspace (structural, so WorkspaceMeta fits). */
+export interface PromptWorkspace {
+	isolated?: boolean;
+	worktreePath?: string;
+	branch?: string;
+	baseRef?: string;
+	baseCommit?: string;
+	defaultBranch?: string;
+	reason?: string;
+	[key: string]: unknown;
+}
+
+/** Shared workspace-isolation block for worker/reviewer/auditor prompts. */
+export function renderWorkspaceBlock(workspace?: PromptWorkspace | null, role: "worker" | "observer" = "worker"): string {
+	const ws = workspace;
+	if (!ws) return "";
+	if (ws.isolated === true && ws.worktreePath) {
+		const base = `## Isolated workspace (git worktree)
+
+The working directory is a DEDICATED git worktree for this run, not the user's main checkout:
+- Worktree path: ${String(ws.worktreePath)}
+- Feature branch: ${String(ws.branch ?? "?")} (based on ${String(ws.baseRef ?? ws.defaultBranch ?? "?")}${ws.baseCommit ? ` @ ${String(ws.baseCommit).slice(0, 7)}` : ""})
+- The user's main checkout stays clean on its own branch; parallel runs get their own worktrees.
+
+`;
+		const tail =
+			role === "worker"
+				? "IMPORTANT: implement your changes here and leave them UNCOMMITTED. Do NOT run `git commit`, `git push`, `git checkout`/`git switch`, `git worktree`, or create/modify a pull request — the orchestrator commits, pushes and opens the draft PR after the auditor approves.\n\n"
+				: "IMPORTANT: this is an isolated copy of the repository; inspect it read-only. Do NOT commit, push, switch branches, or modify a pull request.\n\n";
+		return base + tail;
+	}
+	if (typeof ws.reason === "string") {
+		return `## Workspace\n\nNo git worktree isolation for this run (${String(ws.reason)}); you are working directly in the project directory.\n\n`;
+	}
+	return "";
+}
+
 export function buildWorkerPrompt(opts: {
 	task: string;
 	spec: string;
@@ -178,6 +215,7 @@ export function buildWorkerPrompt(opts: {
 	feedback?: string;
 	maxReviews: number;
 	cwd: string;
+	workspace?: PromptWorkspace | null;
 }): string {
 	const feedbackBlock = opts.feedback?.trim()
 		? `\n## Feedback to address from the previous cycle / audit\n\n${opts.feedback.trim()}\n`
@@ -185,7 +223,7 @@ export function buildWorkerPrompt(opts: {
 	return `# Implementation task (worker cycle ${opts.cycle})
 
 Working directory: ${opts.cwd}
-
+${renderWorkspaceBlock(opts.workspace)}
 ## Original user task
 
 ${opts.task.trim()}
@@ -230,11 +268,12 @@ export function buildReviewerPrompt(opts: {
 	cwd: string;
 	reviewRound: number;
 	maxReviews: number;
+	workspace?: PromptWorkspace | null;
 }): string {
 	return `# Fresh-context review (round ${opts.reviewRound}/${opts.maxReviews})
 
 Working directory: ${opts.cwd}
-
+${renderWorkspaceBlock(opts.workspace, "observer")}
 ## Original task
 
 ${opts.task.trim()}
@@ -324,6 +363,7 @@ export function buildAuditorPrompt(opts: {
 	diffText: string;
 	filesChanged: string[];
 	cwd: string;
+	workspace?: PromptWorkspace | null;
 	auditRound: number;
 	maxAuditCycles: number;
 	workerCycle: number;
@@ -331,7 +371,7 @@ export function buildAuditorPrompt(opts: {
 	return `You are the senior auditor in an orchestrated software workflow. Another model implemented the change; a separate reviewer also reviewed it. Your job is a final, rigorous audit of quality and spec compliance.
 
 Working directory: ${opts.cwd}
-Audit round: ${opts.auditRound} of ${opts.maxAuditCycles} (implementation cycle ${opts.workerCycle})
+${renderWorkspaceBlock(opts.workspace, "observer")}Audit round: ${opts.auditRound} of ${opts.maxAuditCycles} (implementation cycle ${opts.workerCycle})
 
 ## Original user task
 

@@ -74,6 +74,27 @@ export interface ViewerConfig {
 	authToken?: string;
 }
 
+/**
+ * Repo-local git worktree isolation + automatic draft-PR finalization settings.
+ * GLOBAL-CONFIG-ONLY: project `.pi/workflow.json` overrides are always stripped.
+ */
+export interface WorkspaceConfig {
+	/** "worktree" (default) isolates each run in its own git worktree; "inplace" uses the main checkout. */
+	mode: "worktree" | "inplace";
+	/** Repo-local (relative) or absolute/`~` worktrees root. Default ".choregos/worktrees". */
+	worktreesDir: string;
+	/** Feature branch prefix. Default "choregos". */
+	branchPrefix: string;
+	/** Remote used for base resolution + push. Default "origin". */
+	remote: string;
+	/** Optional explicit default branch (auto-detected when unset). */
+	defaultBranch?: string;
+	/** Commit + push + open a draft PR automatically after audit APPROVE. Default true. */
+	autoFinalize: boolean;
+	/** Worktree cleanup policy on abort. "never" (default) keeps worktrees; "force" removes them. */
+	cleanupOnAbort: "never" | "force";
+}
+
 export interface WorkflowConfig {
 	roles: {
 		planner: RoleConfig;
@@ -95,8 +116,8 @@ export interface WorkflowConfig {
 	tmuxBin?: string;
 	/** Reserved for Phase 1 kernel sandboxing; global-config-only. */
 	sandbox?: Record<string, unknown>;
-	/** Reserved for Phase 2 workspace isolation; global-config-only. */
-	workspace?: Record<string, unknown>;
+	/** Repo-local worktree isolation; global-config-only. */
+	workspace: WorkspaceConfig;
 }
 
 export interface LoadedConfig {

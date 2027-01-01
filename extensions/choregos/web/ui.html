@@ -35,6 +35,7 @@
   .pill { font-size: 11px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); }
   .pill.live { color: var(--running); border-color: rgba(63,185,80,0.4); }
   .pill.dead { color: var(--stuck); border-color: rgba(248,81,73,0.4); }
+  .pill.branch { color: var(--accent); border-color: rgba(88,166,255,0.4); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
   .phase { color: var(--accent); font-size: 12px; }
   .runid { color: var(--muted); font-size: 12px; }
   .task { margin: 6px 0 2px; }
@@ -225,7 +226,7 @@ function renderCards() {
   const runs = (state.snapshot?.runs ?? []).filter((r) => {
     if (!matchesFilter(r, state.filter)) return false;
     if (!q) return true;
-    return [r.runId, r.task, r.projectKey, r.cwd, r.phase].join(" ").toLowerCase().includes(q);
+    return [r.runId, r.task, r.projectKey, r.cwd, r.phase, r.workspace?.branch, r.workspace?.worktreePath].join(" ").toLowerCase().includes(q);
   });
   if (!runs.length) { main.append(el("div", { class: "empty" }, "No workflow runs match.")); return; }
   for (const run of runs) main.append(renderCard(run));
@@ -240,6 +241,7 @@ function renderCard(run) {
     orch ? el("span", { class: `pill ${orch.launchMode === "inline" ? "" : run.orchestratorAlive ? "live" : "dead"}` },
       orch.launchMode === "inline" ? "Inline session" : run.orchestratorAlive ? "Orchestrator live" : "Orchestrator dead") : null,
     run.lingeringTmux ? el("span", { class: "pill" }, "lingering tmux") : null,
+    workspacePill(run),
     el("span", { class: "runid" }, `${run.projectKey} / ${run.runId}`));
   const task = el("div", { class: "task" }, run.task || "(no task)");
   const meta = el("div", { class: "meta" },
@@ -262,6 +264,15 @@ function renderCard(run) {
   if (preview) card.append(preview);
   card.append(actions);
   return card;
+}
+
+/** Compact branch pill for repo-local worktree isolation (null when not isolated). */
+function workspacePill(run) {
+  const ws = run?.workspace;
+  if (!ws || !ws.isolated || !ws.branch) return null;
+  // An intentionally removed worktree wins over a bare "missing" directory.
+  const missing = ws.removedAt ? " (removed)" : ws.exists === false ? " (missing)" : "";
+  return el("span", { class: `pill branch${missing ? " dead" : ""}`, title: ws.worktreePath ?? "" }, `${ws.branch}${missing}`);
 }
 
 const ACTIVE_PHASES = new Set(["planning", "implementing", "auditing"]);
@@ -361,11 +372,16 @@ async function recoverStep(run, forceKillStep) {
   } catch (error) { toast(`Recover failed: ${error.message}`); }
 }
 
-async function abortRun(run, killOrchestrator) {
-  if (!confirm(`Abort run ${run.runId}?${killOrchestrator ? " Orchestrator session will be killed too." : " Subagent tmux session killed; orchestrator kept."}`)) return;
+async function abortRun(run, killOrchestrator, removeWorktree) {
+  const wsNote = removeWorktree ? " Run worktree will be removed (branch kept)." : "";
+  if (!confirm(`Abort run ${run.runId}?${killOrchestrator ? " Orchestrator session will be killed too." : " Subagent tmux session killed; orchestrator kept."}${wsNote}`)) return;
   try {
+    const body = { killTmux: true, killOrchestrator };
+    // Only send removeWorktree when the user opted in; omitting it lets the
+    // server apply config.workspace.cleanupOnAbort.
+    if (removeWorktree) body.removeWorktree = true;
     await api(`/api/workflows/${encodeURIComponent(run.projectKey)}/${encodeURIComponent(run.runId)}/abort`,
-      { method: "POST", body: JSON.stringify({ killTmux: true, killOrchestrator }) });
+      { method: "POST", body: JSON.stringify(body) });
     toast(`Aborted ${run.runId}`);
     refresh();
   } catch (error) { toast(`Abort failed: ${error.message}`); }
@@ -545,6 +561,7 @@ function renderCtlBar(run) {
   // Preserve the "also kill orchestrator" checkbox across re-renders (SSE ticks
   // re-render the ctl bar; wiping it would silently uncheck a user selection).
   const killChecked = $("#killOrchChk")?.checked === true;
+  const wtChecked = $("#removeWtChk")?.checked === true;
   ctl.innerHTML = "";
   if (run.canResumeOrchestrator) {
     ctl.append(el("button", { onclick: () => resumeOrchestrator(run, "resume") }, "Resume Orchestrator"));
@@ -555,10 +572,18 @@ function renderCtlBar(run) {
     ctl.append(el("button", { class: "danger", onclick: () => recoverStep(run, true) }, "Kill Hung Step & Recover"));
   }
   const label = el("label", {}, el("input", { type: "checkbox", id: "killOrchChk" }), "Also kill orchestrator tmux session");
-  ctl.append(el("button", { class: "danger", onclick: () => abortRun(run, $("#killOrchChk")?.checked === true) }, "Abort Workflow"));
+  ctl.append(el("button", { class: "danger", onclick: () => abortRun(run, $("#killOrchChk")?.checked === true, $("#removeWtChk")?.checked === true) }, "Abort Workflow"));
   ctl.append(label);
   const chk = $("#killOrchChk");
   if (chk) chk.checked = killChecked;
+  // Worktree removal is only offered for runs that actually have a live worktree.
+  if (run.workspace?.isolated && run.workspace?.exists) {
+    const wtLabel = el("label", { title: run.workspace.worktreePath ?? "" },
+      el("input", { type: "checkbox", id: "removeWtChk" }), `Also remove worktree (${run.workspace.branch ?? "?"})`);
+    ctl.append(wtLabel);
+    const wtChk = $("#removeWtChk");
+    if (wtChk) wtChk.checked = wtChecked;
+  }
 }
 
 /**
