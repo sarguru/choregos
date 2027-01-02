@@ -480,6 +480,6 @@ test("runStep (tmux) and workflowStatus route every tmux call through -L chorego
 	assert.equal(status.found, true);
 	const statusCalls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
 	assert.ok(statusCalls.some((c) => c.startsWith("-L choregos list-windows")), `workflowStatus must use -L choregos: ${JSON.stringify(statusCalls)}`);
-	assert.match(status.text, /tmux -L choregos attach -t cg-sock-1/);
+	assert.match(status.text, /tmux -L choregos attach -t '=cg-sock-1'/);
 	cleanupDir(dir);
 });

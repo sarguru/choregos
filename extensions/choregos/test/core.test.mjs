@@ -4,7 +4,8 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -383,10 +384,10 @@ test("tmux socket helpers: resolveTmuxSocket, tmuxSocketArgs, formatTmuxAttach",
 	assert.equal(tmux.resolveTmuxSocket({ tmux: { socket: "../bad" } }), "choregos", "path traversal sockets rejected");
 	assert.equal(tmux.resolveTmuxSocket({ tmux: { socket: "custom-sock" } }), "custom-sock");
 	assert.deepEqual(tmux.tmuxSocketArgs({ tmux: { socket: "custom-sock" } }), ["-L", "custom-sock"]);
-	assert.equal(tmux.formatTmuxAttach({}, "orch-x"), "tmux -L choregos attach -t orch-x");
+	assert.equal(tmux.formatTmuxAttach({}, "orch-x"), "tmux -L choregos attach -t '=orch-x'");
 	assert.equal(
 		tmux.formatTmuxAttach({}, "cg-x:@2"),
-		"tmux -L choregos select-window -t cg-x:@2 && tmux -L choregos attach -t =cg-x",
+		"tmux -L choregos select-window -t '=cg-x:@2' && tmux -L choregos attach -t '=cg-x'",
 	);
 	assert.equal(tmux.isValidSocket("a b"), false);
 	assert.equal(tmux.isValidSocket("-flag"), false);
@@ -745,4 +746,352 @@ test("safeJsonConfigForEnv redacts viewer.authToken", async () => {
 	assert.ok(!json.includes("authToken"));
 	// Other viewer settings survive.
 	assert.ok(json.includes(String(config.viewer.port)));
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 1: formatAttachCommand shell-safety across zsh and bash (real shells).
+// ---------------------------------------------------------------------------
+
+function makeArgvShim(dir) {
+	const logPath = join(dir, "argv.log");
+	const binDir = join(dir, "bin");
+	mkdirSync(binDir, { recursive: true });
+	const shim = join(binDir, "tmux");
+	// Records each invocation's exact argv: one arg per field, \037-separated,
+	// one record per line.
+	writeFileSync(
+		shim,
+		`#!/bin/bash\nprintf '%s\\037' "$@" >> ${JSON.stringify(logPath)}\nprintf '\\n' >> ${JSON.stringify(logPath)}\nexit 0\n`,
+		"utf8",
+	);
+	chmodSync(shim, 0o755);
+	return { logPath, binDir };
+}
+
+function parseArgvLog(logPath) {
+	const content = readFileSync(logPath, "utf8");
+	return content
+		.split("\n")
+		.filter((l) => l.length > 0)
+		.map((line) => {
+			// printf '%s\037' leaves a trailing separator: drop the final empty field.
+			const fields = line.split("\x1f");
+			if (fields.at(-1) === "") fields.pop();
+			return fields;
+		});
+}
+
+test("formatAttachCommand: pure matrix, edge cases, custom/invalid sockets, alias parity", async () => {
+	const tmux = await import("../lib/tmux.mjs");
+	assert.equal(typeof tmux.shQuote, "function", "shQuote must stay exported");
+	// Pure formatting.
+	assert.equal(tmux.formatAttachCommand("orch-123"), "tmux -L choregos attach -t '=orch-123'");
+	assert.equal(
+		tmux.formatAttachCommand("cg-run:@1"),
+		"tmux -L choregos select-window -t '=cg-run:@1' && tmux -L choregos attach -t '=cg-run'",
+	);
+	assert.equal(tmux.formatAttachCommand("=foo"), "tmux -L choregos attach -t '==foo'");
+	// Edge cases.
+	assert.equal(tmux.formatAttachCommand(""), "");
+	assert.equal(tmux.formatAttachCommand(null), "");
+	assert.equal(tmux.formatAttachCommand(undefined), "");
+	assert.equal(tmux.formatAttachCommand("cg-run:"), "tmux -L choregos attach -t '=cg-run'", "trailing colon falls through to session-only");
+	assert.equal(tmux.formatAttachCommand(":@1"), "", "empty session must return empty");
+	assert.equal(tmux.formatAttachCommand(":"), "");
+	// Socket resolution: strings, {socket} objects, configs, invalid fallbacks.
+	assert.equal(tmux.formatAttachCommand("orch-x", "custom-sock"), "tmux -L custom-sock attach -t '=orch-x'");
+	assert.equal(tmux.formatAttachCommand("orch-x", "../bad"), "tmux -L choregos attach -t '=orch-x'", "invalid socket string falls back to choregos");
+	assert.equal(tmux.formatAttachCommand("orch-x", { tmux: { socket: "custom-sock" } }), "tmux -L custom-sock attach -t '=orch-x'");
+	assert.equal(tmux.formatAttachCommand("orch-x", { tmux: { socket: "../bad" } }), "tmux -L choregos attach -t '=orch-x'");
+	assert.equal(tmux.formatAttachCommand("orch-x", { socket: "direct-sock" }), "tmux -L direct-sock attach -t '=orch-x'");
+	// Backward-compatible alias parity.
+	for (const target of ["orch-1", "=eq", "cg-1:@2", "cg-run:", "", null]) {
+		assert.equal(tmux.formatTmuxAttach({}, target), tmux.formatAttachCommand(target, {}));
+		assert.equal(tmux.formatTmuxAttach({ tmux: { socket: "s-sock" } }, target), tmux.formatAttachCommand(target, { tmux: { socket: "s-sock" } }));
+	}
+});
+
+test("formatAttachCommand: real /bin/zsh and /bin/bash execution against an argv-capturing tmux shim", async (t) => {
+	const dir = makeTempDir("wf-attach-");
+	t.after(() => cleanupDir(dir));
+	const tmux = await import("../lib/tmux.mjs");
+	const { logPath, binDir } = makeArgvShim(dir);
+	// Injection canary: must NEVER be created by any vector.
+	try { rmSync("/tmp/should-not-exist", { force: true }); } catch { /* ignore */ }
+
+	const vectors = [
+		{ target: "orch-20270101-162533-08ea", argv: [["-L", "choregos", "attach", "-t", "=orch-20270101-162533-08ea"]] },
+		{
+			target: "cg-20270101-162533-08ea:@1",
+			argv: [
+				["-L", "choregos", "select-window", "-t", "=cg-20270101-162533-08ea:@1"],
+				["-L", "choregos", "attach", "-t", "=cg-20270101-162533-08ea"],
+			],
+		},
+		{ target: "=eq-start", argv: [["-L", "choregos", "attach", "-t", "==eq-start"]] },
+		{
+			target: "=eq-start:@2",
+			argv: [
+				["-L", "choregos", "select-window", "-t", "==eq-start:@2"],
+				["-L", "choregos", "attach", "-t", "==eq-start"],
+			],
+		},
+		{ target: "my session's $HOME *?[]", argv: [["-L", "choregos", "attach", "-t", "=my session's $HOME *?[]"]] },
+		{ target: "-leading-dash", argv: [["-L", "choregos", "attach", "-t", "=-leading-dash"]] },
+		{ target: "$(touch /tmp/should-not-exist)", argv: [["-L", "choregos", "attach", "-t", "=$(touch /tmp/should-not-exist)"]] },
+		{ target: "orch-custom", config: { tmux: { socket: "custom-sock" } }, argv: [["-L", "custom-sock", "attach", "-t", "=orch-custom"]] },
+	];
+
+	for (const shell of ["/bin/zsh", "/bin/bash"]) {
+		if (!existsSync(shell)) continue; // zsh may be absent on non-macOS hosts
+		for (const v of vectors) {
+			writeFileSync(logPath, "", "utf8");
+			const cmd = tmux.formatAttachCommand(v.target, v.config);
+			const res = spawnSync(shell, ["-c", cmd], {
+				encoding: "utf8",
+				env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+			});
+			assert.equal(res.status, 0, `${shell} must exit 0 for ${JSON.stringify(v.target)}: stderr=${res.stderr}`);
+			assert.equal(res.stderr ?? "", "", `${shell} stderr must be empty for ${JSON.stringify(v.target)}`);
+			assert.deepEqual(parseArgvLog(logPath), v.argv, `${shell} argv mismatch for ${JSON.stringify(v.target)}`);
+		}
+	}
+	assert.ok(!existsSync("/tmp/should-not-exist"), "command substitution must never execute");
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 5: openInTerminal hardening (AppleScript validity, .command fallback,
+// iTerm wrapper, 404/501 semantics, null-safe hook errors).
+// ---------------------------------------------------------------------------
+
+const LIVE_INVENTORY = { available: true, sessions: [{ name: "wf-run-x" }], windows: [], panes: [], clients: [] };
+
+test("openInTerminal: Terminal.app AppleScript is Terminal.sdef-valid, focused detail, and compiles via osacompile", async (t) => {
+	const dir = makeTempDir("wf-oterm-");
+	t.after(() => cleanupDir(dir));
+	const fakeTmux = join(dir, "fake-tmux.sh");
+	writeFileSync(fakeTmux, "#!/bin/bash\nexit 0\n", "utf8");
+	chmodSync(fakeTmux, 0o755);
+	const { openInTerminal } = await import("../lib/tmux.mjs");
+	const captured = [];
+	const hooks = {
+		runAppleScript: (script, args) => {
+			captured.push({ script, args });
+			return { status: 0, stdout: "focused" };
+		},
+		openApp: () => ({ status: 0 }),
+	};
+	// Custom socket must appear in the generated attach command.
+	const config = { tmuxBin: fakeTmux, tmux: { socket: "custom-sock" }, viewer: { terminal: "terminal" } };
+	const r = openInTerminal(config, { session: "wf-run-x", hooks, inventory: LIVE_INVENTORY });
+	assert.equal(r.ok, true);
+	assert.equal(r.detail, "focused");
+	assert.match(r.attachCommand ?? "", /^exec env -u TMUX '.*' -L 'custom-sock' attach-session -t '=wf-run-x'$/);
+	const script = captured[0]?.script ?? "";
+	assert.ok(!/\bselect t\b/.test(script), "invalid Terminal.sdef 'select t' must NOT appear");
+	for (const stmt of [
+		"set selected of t to true",
+		"set miniaturized of w to false",
+		"set index of w to 1",
+		"set frontmost of w to true",
+		"(count of ttyList) > 0",
+	]) {
+		assert.ok(script.includes(stmt), `Terminal AppleScript must contain: ${stmt}`);
+	}
+	// The window/tab scan must live INSIDE the (count of ttyList) > 0 guard.
+	const guardIdx = script.indexOf("(count of ttyList) > 0");
+	const repeatIdx = script.indexOf("repeat with w in windows");
+	assert.ok(guardIdx !== -1 && repeatIdx > guardIdx, "the repeat loop must be inside the ttyList count guard");
+	// Compile validation via osacompile (macOS only).
+	if (existsSync("/usr/bin/osacompile")) {
+		const scriptFile = join(dir, "script.applescript");
+		writeFileSync(scriptFile, script, "utf8");
+		const comp = spawnSync("/usr/bin/osacompile", ["-o", join(dir, "out.scpt"), scriptFile], { encoding: "utf8" });
+		assert.equal(comp.status, 0, `osacompile must accept the script: ${comp.stderr}`);
+		assert.equal(comp.stderr ?? "", "");
+	}
+});
+
+test("openInTerminal: osascript failure falls back to a self-cleaning .command launcher", async (t) => {
+	const dir = makeTempDir("wf-ocmd-");
+	t.after(() => cleanupDir(dir));
+	const fakeTmux = join(dir, "fake-tmux.sh");
+	writeFileSync(fakeTmux, "#!/bin/bash\nexit 0\n", "utf8");
+	chmodSync(fakeTmux, 0o755);
+	const { openInTerminal } = await import("../lib/tmux.mjs");
+	let fallbackFile = null;
+	const hooks = {
+		runAppleScript: () => ({ status: 1, stdout: "", stderr: "Automation error -1743" }),
+		openApp: (app, file) => {
+			fallbackFile = file;
+			return { status: 0 };
+		},
+	};
+	if (fallbackFile) rmSync(fallbackFile, { force: true });
+	t.after(() => {
+		if (fallbackFile) rmSync(fallbackFile, { force: true });
+	});
+	const config = { tmuxBin: fakeTmux, viewer: { terminal: "terminal" } };
+	const r = openInTerminal(config, { session: "wf-run-x", hooks, inventory: LIVE_INVENTORY });
+	assert.equal(r.ok, true);
+	assert.equal(r.fallback, true);
+	assert.match(r.attachCommand ?? "", /^exec env -u TMUX '.*' -L 'choregos' attach-session -t '=wf-run-x'$/);
+	assert.ok(fallbackFile, "openApp must receive a .command fallback file");
+	const body = readFileSync(fallbackFile, "utf8");
+	assert.ok(body.startsWith("#!/bin/bash"), `fallback must be a bash script: ${body}`);
+	assert.ok(body.includes('rm -f -- "$0";'), "fallback must self-clean before exec");
+	assert.ok(body.includes("exec env -u TMUX"), "fallback must unset nested TMUX");
+	assert.ok(body.includes("-L 'choregos'"), "fallback must target the dedicated socket");
+	assert.ok(body.includes("attach-session -t '=wf-run-x'"));
+});
+
+test("openInTerminal: iTerm2 gets an explicit /bin/bash -c wrapper (spaces in tmuxBin are quoted)", async (t) => {
+	const dir = makeTempDir("wf-oitm-");
+	t.after(() => cleanupDir(dir));
+	const binDir = join(dir, "bin with space");
+	mkdirSync(binDir, { recursive: true });
+	const fakeTmux = join(binDir, "fake tmux");
+	writeFileSync(fakeTmux, "#!/bin/bash\nexit 0\n", "utf8");
+	chmodSync(fakeTmux, 0o755);
+	const { openInTerminal, shQuote } = await import("../lib/tmux.mjs");
+	const captured = [];
+	const hooks = {
+		runAppleScript: (script, args) => {
+			captured.push({ script, args });
+			return { status: 0, stdout: "opened" };
+		},
+		openApp: () => ({ status: 0 }),
+	};
+	const config = { tmuxBin: fakeTmux, viewer: { terminal: "iterm" } };
+	const r = openInTerminal(config, { session: "wf-run-x", hooks, inventory: LIVE_INVENTORY });
+	assert.equal(r.ok, true);
+	assert.equal(r.app, "iTerm");
+	const itermCmd = captured[0]?.args?.[0] ?? "";
+	// The wrapper must be exactly `/bin/bash -c '<shell-quoted attach command>'`.
+	assert.equal(itermCmd, `/bin/bash -c ${shQuote(r.attachCommand)}`, `iTerm2 must receive an explicit shell wrapper: ${itermCmd}`);
+	assert.ok(r.attachCommand.startsWith("exec env -u TMUX "), "iTerm attach command must unset nested TMUX");
+	assert.match(r.attachCommand, /-L 'choregos' attach-session/, "iTerm wrapper must use the dedicated socket");
+	assert.ok(
+		r.attachCommand.includes(`'${fakeTmux}'`),
+		`tmux binary path with spaces must be single-quoted: ${r.attachCommand}`,
+	);
+	assert.ok(!/^exec /.test(itermCmd), "iTerm must never receive a bare 'exec ...' command");
+});
+
+test("openInTerminal: missing session, stopped server, and failed select-window return 404 with attachCommand and zero hook calls", async (t) => {
+	const dir = makeTempDir("wf-o404-");
+	t.after(() => cleanupDir(dir));
+	const fakeTmux = join(dir, "fake-tmux.sh");
+	// -L-aware fake tmux: has-session succeeds; select-window fails like real tmux.
+	writeFileSync(
+		fakeTmux,
+		`#!/bin/bash\nsub="$1"; [ "$1" = "-L" ] && sub="$3"\ncase "$sub" in\n  has-session) exit 0 ;;\n  select-window) echo "can't find window: $4" >&2; exit 1 ;;\nesac\nexit 0\n`,
+		"utf8",
+	);
+	chmodSync(fakeTmux, 0o755);
+	const { openInTerminal } = await import("../lib/tmux.mjs");
+	let hookCalls = 0;
+	const hooks = {
+		runAppleScript: () => {
+			hookCalls++;
+			return { status: 0, stdout: "opened" };
+		},
+		openApp: () => {
+			hookCalls++;
+			return { status: 0 };
+		},
+	};
+	const config = { tmuxBin: fakeTmux };
+
+	// Missing session in a live inventory.
+	const r1 = openInTerminal(config, { session: "wf-missing", hooks, inventory: LIVE_INVENTORY });
+	assert.equal(r1.ok, false);
+	assert.equal(r1.status, 404);
+	assert.match(r1.error ?? "", /wf-missing/);
+	assert.equal(r1.attachCommand, "tmux -L choregos attach -t '=wf-missing'");
+
+	// Stopped tmux server.
+	const r2 = openInTerminal(config, { session: "wf-run-x", hooks, inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] } });
+	assert.equal(r2.ok, false);
+	assert.equal(r2.status, 404);
+	assert.match(r2.error ?? "", /server is not running/);
+	assert.equal(r2.attachCommand, "tmux -L choregos attach -t '=wf-run-x'");
+
+	// Failed select-window (session exists, window does not). No inventory passed:
+	// hasSession resolves via the -L-aware fake tmux, then select-window fails.
+	const r3 = openInTerminal(config, { session: "wf-run-x", window: "@9", hooks });
+	assert.equal(r3.ok, false);
+	assert.equal(r3.status, 404);
+	assert.equal(r3.attachCommand, "tmux -L choregos attach -t '=wf-run-x'", "select-window failures fall back to the session-only command");
+	assert.equal(hookCalls, 0, "no terminal hook may run for a 404 target");
+});
+
+test("openInTerminal: non-macOS returns 501 with a dedicated-socket attachCommand", async (t) => {
+	const dir = makeTempDir("wf-o501-");
+	t.after(() => cleanupDir(dir));
+	const { openInTerminal } = await import("../lib/tmux.mjs");
+	const r = openInTerminal({ tmuxBin: "/usr/bin/env" }, { session: "wf-run-x", inventory: LIVE_INVENTORY, platform: "linux" });
+	assert.equal(r.ok, false);
+	assert.equal(r.status, 501);
+	assert.match(r.error ?? "", /macOS/);
+	assert.equal(r.attachCommand, "tmux -L choregos attach -t '=wf-run-x'");
+});
+
+test("openInTerminal: switch-client with omitted inventory returns 409 when no client is attached", async (t) => {
+	const dir = makeTempDir("wf-osw-");
+	t.after(() => cleanupDir(dir));
+	const fakeTmux = join(dir, "fake-tmux.sh");
+	// has-session succeeds; list-sessions fails so the fetched inventory has no clients.
+	writeFileSync(
+		fakeTmux,
+		`#!/bin/bash\nsub="$1"; [ "$1" = "-L" ] && sub="$3"\ncase "$sub" in\n  has-session) exit 0 ;;\n  list-sessions) exit 1 ;;\nesac\nexit 0\n`,
+		"utf8",
+	);
+	chmodSync(fakeTmux, 0o755);
+	const { openInTerminal } = await import("../lib/tmux.mjs");
+	const r = openInTerminal({ tmuxBin: fakeTmux }, { session: "wf-run-x", mode: "switch-client" });
+	assert.equal(r.ok, false);
+	assert.equal(r.status, 409);
+	assert.match(r.error ?? "", /No attached tmux client/);
+});
+
+test("openInTerminal: null-safe hook results (missing stderr/stdout/error) never throw", async (t) => {
+	const dir = makeTempDir("wf-onull-");
+	t.after(() => cleanupDir(dir));
+	const fakeTmux = join(dir, "fake-tmux.sh");
+	writeFileSync(fakeTmux, "#!/bin/bash\nexit 0\n", "utf8");
+	chmodSync(fakeTmux, 0o755);
+	const { openInTerminal } = await import("../lib/tmux.mjs");
+	const config = { tmuxBin: fakeTmux, viewer: { terminal: "terminal" } };
+
+	// Both osascript and the open fallback fail with BARE results (no stderr/stdout).
+	const r1 = openInTerminal(config, {
+		session: "wf-run-x",
+		hooks: { runAppleScript: () => ({ status: 1 }), openApp: () => ({ status: 1 }) },
+		inventory: LIVE_INVENTORY,
+	});
+	assert.equal(r1.ok, false);
+	assert.equal(r1.status, 500);
+	assert.match(r1.error ?? "", /Failed to open Terminal/);
+	// Failure payloads carry the copyable (non-exec) attach command.
+	assert.equal(r1.attachCommand, "tmux -L choregos attach -t '=wf-run-x'");
+
+	// Success with missing stdout falls back to the "opened" detail.
+	const r2 = openInTerminal(config, {
+		session: "wf-run-x",
+		hooks: { runAppleScript: () => ({ status: 0 }), openApp: () => ({ status: 0 }) },
+		inventory: LIVE_INVENTORY,
+	});
+	assert.equal(r2.ok, true);
+	assert.equal(r2.detail, "opened");
+
+	// Ghostty failure with a bare openApp result reports the status cleanly.
+	const r3 = openInTerminal({ tmuxBin: fakeTmux, viewer: { terminal: "ghostty" } }, {
+		session: "wf-run-x",
+		hooks: { openApp: () => ({ status: 7 }) },
+		inventory: LIVE_INVENTORY,
+	});
+	assert.equal(r3.ok, false);
+	assert.equal(r3.status, 500);
+	assert.match(r3.error ?? "", /Ghostty/);
 });

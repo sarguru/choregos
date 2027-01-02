@@ -39,14 +39,75 @@ export function tmuxSocketArgs(config) {
 	return ["-L", resolveTmuxSocket(config)];
 }
 
-/** Human-readable attach command for a tmux target on the dedicated socket. */
-export function formatTmuxAttach(config, target) {
-	const bin = "tmux";
-	const socket = resolveTmuxSocket(config);
-	if (typeof target === "string" && target.includes(":")) {
-		return `${bin} -L ${socket} select-window -t ${target} && ${bin} -L ${socket} attach -t =${target.split(":")[0]}`;
+/**
+ * POSIX single-quote shell helper: neutralizes all expansions (zsh EQUALS, $var,
+ * $(...), globs, word splitting, quote injection) across zsh/bash/sh/dash/fish.
+ */
+export function shQuote(value) {
+	return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Format a shell-safe tmux attach command for the given target on the dedicated socket.
+ *
+ * Target forms:
+ *   - "session"       -> tmux -L <socket> attach -t '=session'
+ *   - "=session"      -> tmux -L <socket> attach -t '==session' (literal = in name)
+ *   - "session:win"   -> tmux -L <socket> select-window -t '=session:win' && attach
+ *   - "=session:win"  -> tmux -L <socket> select-window -t '==session:win' && attach
+ *   - "" or null      -> ""
+ *
+ * The '=' prefix is tmux's exact-match flag (prevents prefix-collision between
+ * orch-1 and orch-123). Single-quoting neutralizes all shell expansions.
+ *
+ * @param {string} target - tmux target (session, =session, session:window, etc.)
+ * @param {Object|string} configOrSocket - config object or socket name string
+ * @returns {string} shell-safe attach command, or "" for invalid/empty targets
+ */
+export function formatAttachCommand(target, configOrSocket) {
+	// Socket resolution: string arg is a socket name; object arg extracts config.tmux.socket.
+	let socket;
+	if (typeof configOrSocket === "string") {
+		socket = isValidSocket(configOrSocket) ? configOrSocket : DEFAULT_TMUX_SOCKET;
+	} else if (configOrSocket && typeof configOrSocket === "object" && typeof configOrSocket.socket === "string") {
+		socket = isValidSocket(configOrSocket.socket) ? configOrSocket.socket : DEFAULT_TMUX_SOCKET;
+	} else {
+		socket = resolveTmuxSocket(configOrSocket);
 	}
-	return `${bin} -L ${socket} attach -t ${target}`;
+
+	const raw = String(target ?? "").trim();
+	if (!raw) return "";
+
+	const bin = "tmux";
+	// Split on first colon only (session:window form).
+	const colon = raw.indexOf(":");
+
+	if (colon !== -1) {
+		const session = raw.slice(0, colon);
+		const win = raw.slice(colon + 1);
+
+		// Guard against malformed ":" or ":@1" (empty session).
+		if (!session) return "";
+
+		if (win) {
+			// session:window -> select-window then attach to session
+			return `${bin} -L ${socket} select-window -t ${shQuote(`=${session}:${win}`)} && ${bin} -L ${socket} attach -t ${shQuote(`=${session}`)}`;
+		} else {
+			// Trailing colon (e.g. "cg-run:") -> treat as session-only
+			return `${bin} -L ${socket} attach -t ${shQuote(`=${session}`)}`;
+		}
+	}
+
+	// Session-only (with or without leading '=').
+	return `${bin} -L ${socket} attach -t ${shQuote(`=${raw}`)}`;
+}
+
+/**
+ * Backward-compatible alias for formatAttachCommand.
+ * @deprecated Use formatAttachCommand(target, config) instead
+ */
+export function formatTmuxAttach(config, target) {
+	return formatAttachCommand(target, config);
 }
 
 /**
@@ -72,11 +133,6 @@ export function isValidWindow(value) {
 }
 export function isValidPane(value) {
 	return typeof value === "string" && PANE_RE.test(value);
-}
-
-/** Shell-quote a value for bash (single quotes, escaped inner quotes). */
-export function shQuote(value) {
-	return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 /**
@@ -339,43 +395,129 @@ function writeCommandFile(content) {
 	return file;
 }
 
+/**
+ * Self-cleaning .command file: removes itself before executing the attach command.
+ */
+function commandFileBody(attachCmd) {
+	return `#!/bin/bash\nrm -f -- "$0"; ${attachCmd}\n`;
+}
+
 function runAppleScript(script, args = []) {
-	const res = spawnSync("/usr/bin/osascript", ["-e", script, ...args], { encoding: "utf8", timeout: 10_000 });
-	return { status: res.status ?? 1, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+	// The '--' terminator separates the script from any positional arguments.
+	const res = spawnSync("/usr/bin/osascript", ["-e", script, "--", ...args], { encoding: "utf8", timeout: 10_000 });
+	return {
+		status: res.status ?? (res.error ? 1 : 0),
+		stdout: res.stdout ?? "",
+		stderr: res.stderr ?? "",
+		error: res.error
+	};
 }
 
 /**
  * Open (or focus) a terminal attached to the given tmux session/window.
  * mode: "terminal" (default) | "switch-client".
  * terminalPreference: auto | terminal | iterm | ghostty | tmux-switch.
+ *
+ * @param {Object} config - workflow config
+ * @param {Object} opts - options object
+ * @returns {Object} result with ok, status, error?, attachCommand?, etc.
  */
-export function openInTerminal(config, { session, window, mode = "terminal", terminalPreference, inventory, hooks } = {}) {
+export function openInTerminal(config, { session, window, mode = "terminal", terminalPreference, inventory, hooks, platform = process.platform } = {}) {
 	// `hooks` allows tests to capture the generated osascript/open commands
 	// without touching real applications: { runAppleScript(script, args), openApp(app, file) }.
 	const runAs = hooks?.runAppleScript ?? ((script, args) => runAppleScript(script, args));
 	const openApp = hooks?.openApp ?? ((app, file) => spawnSync("/usr/bin/open", ["-a", app, file], { encoding: "utf8" }));
+
 	if (!isValidSession(session)) throw new Error(`invalid tmux session: ${session}`);
-	if (window !== undefined && window !== null && window !== "") {
-		if (!isValidWindow(window)) throw new Error(`invalid tmux window: ${window}`);
-		tmuxRun(config, ["select-window", "-t", `${session}:${window}`]);
+	const hasWindow = window !== undefined && window !== null && window !== "";
+	if (hasWindow && !isValidWindow(window)) throw new Error(`invalid tmux window: ${window}`);
+
+	// Build the copyable error command (dedicated socket + single-quoted).
+	const copyCmd = formatAttachCommand(hasWindow ? `${session}:${window}` : session, config);
+
+	// Session existence check BEFORE touching any GUI app.
+	if (inventory !== undefined && inventory !== null) {
+		if (!inventory.available) {
+			return { ok: false, status: 404, error: "tmux server is not running (no live sessions).", attachCommand: copyCmd };
+		}
+		if (!(inventory.sessions ?? []).some((s) => s.name === session)) {
+			return { ok: false, status: 404, error: `tmux session "${session}" is not running.`, attachCommand: copyCmd };
+		}
+	} else {
+		if (!hasSession(config, session)) {
+			return { ok: false, status: 404, error: `tmux session "${session}" is not running.`, attachCommand: copyCmd };
+		}
 	}
+
+	// Window selection error check.
+	if (hasWindow) {
+		const sel = tmuxRun(config, ["select-window", "-t", `${session}:${window}`]);
+		if (sel.status !== 0) {
+			return {
+				ok: false,
+				status: 404,
+				error: (sel.stderr ?? sel.error?.message ?? "").trim() || `tmux window "${window}" not found in session "${session}".`,
+				attachCommand: formatAttachCommand(session, config)
+			};
+		}
+	}
+
 	const preference = terminalPreference ?? config?.viewer?.terminal ?? "auto";
+
+	// switch-client mode: attach an already-running tmux client to the session.
 	if (mode === "switch-client" || preference === "tmux-switch") {
-		const client = inventory?.clients?.find((c) => c.sessionName)?.tty;
+		let inv = inventory;
+		if (!inv) {
+			try {
+				inv = listTmuxInventory(config);
+			} catch {
+				inv = { available: false, sessions: [], windows: [], panes: [], clients: [] };
+			}
+		}
+		const client = inv?.clients?.find((c) => c.sessionName)?.tty;
 		if (!client) {
 			return { ok: false, status: 409, error: "No attached tmux client to switch (open a tmux client first, or use terminal mode)." };
 		}
 		const res = tmuxRun(config, ["switch-client", "-c", client, "-t", `=${session}`]);
-		if (res.status !== 0) return { ok: false, status: 409, error: res.stderr.trim() || "tmux switch-client failed" };
+		if (res.status !== 0) {
+			return { ok: false, status: 409, error: (res.stderr ?? res.error?.message ?? "").trim() || "tmux switch-client failed" };
+		}
 		return { ok: true, mode: "switch-client", session };
 	}
 
+	// Non-macOS guard (before attempting any GUI launches).
+	if (!hooks && platform !== "darwin") {
+		return {
+			ok: false,
+			status: 501,
+			error: "Open in Terminal is only supported on macOS. Copy and run the tmux attach command manually.",
+			attachCommand: copyCmd
+		};
+	}
+
+	// Fetch inventory if omitted (for terminal modes that need attachedTtys).
+	let inv = inventory;
+	if (!inv) {
+		try {
+			inv = listTmuxInventory(config);
+		} catch {
+			inv = { available: false, sessions: [], windows: [], panes: [], clients: [] };
+		}
+	}
+	const attachedTtys = (inv?.clients ?? []).filter((c) => c.sessionName === session).map((c) => c.tty);
+
+	// Build the nested-TMUX-safe attach command (env -u TMUX, dedicated socket,
+	// exact match). resolveTmuxBin runs HERE (after the 404/501 guards) so
+	// environments without tmux on PATH still return clean JSON errors.
 	const tmuxBin = resolveTmuxBin(config);
-	const attachedTtys = (inventory?.clients ?? []).filter((c) => c.sessionName === session).map((c) => c.tty);
-	const attachCmd = `exec ${shQuote(tmuxBin)} -L ${shQuote(resolveTmuxSocket(config))} attach-session -t ${shQuote(`=${session}`)}`;
+	const socketName = resolveTmuxSocket(config);
+	const attachCmd = `exec env -u TMUX ${shQuote(tmuxBin)} -L ${shQuote(socketName)} attach-session -t ${shQuote(`=${session}`)}`;
 
 	if (preference === "auto" || preference === "terminal") {
 		// AppleScript with zero string interpolation (all values passed via argv).
+		// Terminal.sdef valid: no 'select t' (invalid); use set selected of t, unminiaturize,
+		// set index/frontmost. The window/tab scan is guarded by `(count of ttyList) > 0`
+		// so an empty tty list falls straight through to `do script`.
 		const script = [
 			"on run argv",
 			"  set targetSession to item 1 of argv",
@@ -383,17 +525,23 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 			"  set ttyList to my splitList(item 3 of argv)",
 			"  tell application \"Terminal\"",
 			"    activate",
-			"    repeat with w in windows",
-			"      repeat with t in tabs of w",
-			"        try",
-			"          if tty of t is in ttyList then",
-			"            select t",
-			"            set index of w to 1",
-			"            return \"focused\"",
-			"          end if",
-			"        end try",
+			"    if (count of ttyList) > 0 then",
+			"      repeat with w in windows",
+			"        repeat with t in tabs of w",
+			"          try",
+			"            if tty of t is in ttyList then",
+			"              set selected of t to true",
+			"              try",
+			"                set miniaturized of w to false",
+			"              end try",
+			"              set index of w to 1",
+			"              set frontmost of w to true",
+			"              return \"focused\"",
+			"            end if",
+			"          end try",
+			"        end repeat",
 			"      end repeat",
-			"    end repeat",
+			"    end if",
 			"    do script attachCmd",
 			"    return \"opened\"",
 			"  end tell",
@@ -406,13 +554,18 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 		].join("\n");
 		const res = runAs(script, [session, attachCmd, attachedTtys.join("\n")]);
 		if (res.status === 0) {
-			return { ok: true, mode: "terminal", app: "Terminal", detail: res.stdout.trim() || "opened", attachCommand: attachCmd };
+			return { ok: true, mode: "terminal", app: "Terminal", detail: (res.stdout ?? "").trim() || "opened", attachCommand: attachCmd };
 		}
-		// Fallback (e.g. macOS Automation permission denied, -1743): .command launcher.
-		const file = writeCommandFile(`#!/bin/bash\n${attachCmd}\n`);
+		// Fallback (e.g. macOS Automation permission denied, -1743): self-cleaning .command launcher.
+		const file = writeCommandFile(commandFileBody(attachCmd));
 		const openRes = openApp("Terminal", file);
 		if (openRes.status !== 0) {
-			return { ok: false, status: 500, error: `Failed to open Terminal (${res.stderr.trim() || res.status}; open fallback: ${openRes.stderr.trim()})` };
+			return {
+				ok: false,
+				status: 500,
+				error: `Failed to open Terminal (${(res.stderr ?? res.error?.message ?? "").trim() || res.status}; open fallback: ${(openRes.stderr ?? openRes.error?.message ?? "").trim() || openRes.status})`,
+				attachCommand: copyCmd
+			};
 		}
 		return {
 			ok: true,
@@ -426,33 +579,50 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 	}
 
 	if (preference === "iterm") {
+		// iTerm2 requires an explicit shell wrapper (not bare 'exec ...').
+		const itermCmd = `/bin/bash -c ${shQuote(attachCmd)}`;
 		const script = [
 			"on run argv",
-			"  set attachCmd to item 1 of argv",
+			"  set itermCmd to item 1 of argv",
 			"  tell application \"iTerm\"",
 			"    activate",
-			"    create window with default profile command attachCmd",
+			"    create window with default profile command itermCmd",
 			"    return \"opened\"",
 			"  end tell",
 			"end run",
 		].join("\n");
-		const res = runAs(script, [attachCmd]);
-		if (res.status === 0) return { ok: true, mode: "terminal", app: "iTerm", attachCommand: attachCmd };
-		const file = writeCommandFile(`#!/bin/bash\n${attachCmd}\n`);
+		const res = runAs(script, [itermCmd]);
+		if (res.status === 0) {
+			return { ok: true, mode: "terminal", app: "iTerm", detail: (res.stdout ?? "").trim() || "opened", attachCommand: attachCmd };
+		}
+		const file = writeCommandFile(commandFileBody(attachCmd));
 		const openRes = openApp("iTerm", file);
-		if (openRes.status !== 0) return { ok: false, status: 500, error: `Failed to open iTerm: ${res.stderr.trim()}` };
+		if (openRes.status !== 0) {
+			return {
+				ok: false,
+				status: 500,
+				error: `Failed to open iTerm (${(res.stderr ?? res.error?.message ?? "").trim() || res.status}; open fallback: ${(openRes.stderr ?? openRes.error?.message ?? "").trim() || openRes.status})`,
+				attachCommand: copyCmd
+			};
+		}
 		return { ok: true, mode: "terminal", app: "iTerm", fallback: true, attachCommand: attachCmd };
 	}
 
 	if (preference === "ghostty") {
-		// attachCmd already carries `exec`; do not double it.
-		const file = writeCommandFile(`#!/bin/bash\n${attachCmd}\n`);
+		const file = writeCommandFile(commandFileBody(attachCmd));
 		const openRes = openApp("Ghostty", file);
-		if (openRes.status !== 0) return { ok: false, status: 500, error: `Failed to open Ghostty: ${openRes.stderr.trim()}` };
+		if (openRes.status !== 0) {
+			return {
+				ok: false,
+				status: 500,
+				error: `Failed to open Ghostty (${(openRes.stderr ?? openRes.error?.message ?? "").trim() || openRes.status})`,
+				attachCommand: copyCmd
+			};
+		}
 		return { ok: true, mode: "terminal", app: "Ghostty", fallback: true, attachCommand: attachCmd };
 	}
 
-	return { ok: false, status: 400, error: `unknown terminal preference: ${preference}` };
+	return { ok: false, status: 400, error: `unknown terminal preference: ${preference}`, attachCommand: copyCmd };
 }
 
 /**

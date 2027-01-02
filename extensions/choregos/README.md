@@ -7,7 +7,7 @@ A pi extension + skill that implements a human-in-the-loop, multi-agent developm
 By default (`workflow.defaultMode = "detached"`) the pi session where you type a task acts only as a **launcher**:
 
 1. `workflow_start` (or `/workflow <task>`, or `choregos <task>`) creates the run and spawns a **fully detached** interactive pi orchestrator in its own tmux session `orch-<runId>`.
-2. The launcher returns immediately with the run id, `tmux -L choregos attach -t orch-<runId>`, and viewer instructions. **Closing or killing the launcher session never disturbs the workflow** (the orchestrator runs inside the tmux server's process tree with zero inherited fds/TTYs).
+2. The launcher returns immediately with the run id, `tmux -L choregos attach -t '=orch-<runId>'`, and viewer instructions. **Closing or killing the launcher session never disturbs the workflow** (the orchestrator runs inside the tmux server's process tree with zero inherited fds/TTYs).
 3. Inside `orch-<runId>` the orchestrator attaches to the run, runs the planner, presents the plan for your approval, then drives implement -> audit -> done.
 4. If the orchestrator dies (crash, killed pane), the run is detected as **stuck** and can be revived with `workflow_resume` / `choregos resume <runId>` — reusing the exact pi conversation (`--session-dir/--session-id`) or starting fresh (`mode: "fresh"`).
 
@@ -92,7 +92,7 @@ A zero-dependency local dashboard (default `http://127.0.0.1:7745`) that discove
 - `choregos resume <runId> [-C DIR] [-m MODEL] [-f|--fresh] [-a]` revives a dead orchestrator.
 - `choregos ui [--port PORT] [--host HOST] [--open] [--background] [--status] [--stop]` manages the viewer.
 - `choregos ls [--json]` shows machine-wide status, stuck-first.
-- Attach to watch subagents: `tmux -L choregos attach -t cg-<runId>` (detach: `Ctrl-b d`). The orchestrator lives in `tmux -L choregos attach -t orch-<runId>`. Note: all choregos sessions run on the DEDICATED tmux socket (`tmux -L choregos`, configurable via `tmux.socket`), fully isolated from your personal tmux sessions on the default socket.
+- Attach to watch subagents: `tmux -L choregos attach -t '=cg-<runId>'` (detach: `Ctrl-b d`). The orchestrator lives in `tmux -L choregos attach -t '=orch-<runId>'`. Note: all choregos sessions run on the DEDICATED tmux socket (`tmux -L choregos`, configurable via `tmux.socket`), fully isolated from your personal tmux sessions on the default socket.
 
 ## Tools
 

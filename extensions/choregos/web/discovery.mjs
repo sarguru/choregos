@@ -10,7 +10,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, relative, resolve, sep } from "node:path";
 import { defaultConfig } from "../lib/config-core.mjs";
 import { isProcessAlive, isSafeRunId } from "../lib/state-core.mjs";
-import { listTmuxInventory, readTailBytes, resolveTmuxSocket } from "../lib/tmux.mjs";
+import { listTmuxInventory, readTailBytes, resolveTmuxSocket, formatAttachCommand } from "../lib/tmux.mjs";
 
 const ACTIVE_PHASES = new Set(["planning", "implementing", "auditing"]);
 const TERMINAL_PHASES = new Set(["done", "aborted"]);
@@ -175,6 +175,7 @@ export async function discoverWorkflows(opts = {}) {
 			wfRunId: s.wfRunId,
 			wfCwd: s.wfCwd,
 			live: (inventory.panes ?? []).some((p) => p.sessionName === s.name && !p.paneDead),
+			attachCommand: formatAttachCommand(s.name, config),
 		}));
 
 	runs.sort(compareUrgency);
@@ -348,6 +349,8 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 		lingeringTmux,
 		primaryTmuxTarget,
 		secondaryTmuxTarget,
+		attachCommand: primaryTmuxTarget ? formatAttachCommand(primaryTmuxTarget, config) : null,
+		secondaryAttachCommand: secondaryTmuxTarget ? formatAttachCommand(secondaryTmuxTarget, config) : null,
 	};
 }
 

@@ -87,7 +87,7 @@ await new Promise(() => {}); // stay alive so the test can SIGKILL us
 	assert.equal(result.state.orchestrator.tmuxSession, `orch-${runId}`);
 	assert.ok(result.state.orchestrator.pid > 0, "orchestrator pid must be populated");
 	// Phase 0: attach commands target the dedicated choregos tmux socket.
-	assert.match(result.attachCommand ?? "", new RegExp(`tmux -L choregos attach -t orch-${runId}`));
+	assert.match(result.attachCommand ?? "", new RegExp(`tmux -L choregos attach -t '=orch-${runId}'`));
 
 	// tmux session tagged correctly (-F is format; -f would be a filter).
 	const sess = tmuxEnv.tmux(["list-sessions", "-F", "#{session_name}\t#{@wf_role}\t#{@wf_run_id}"]);
@@ -138,7 +138,7 @@ test("crashed orchestrator is detected as stuck and resumable (respawn + fresh)"
 	const spawned = await orch.spawnDetachedOrchestrator({ config, cwd: projectDir, runDir, state });
 	assert.equal(spawned.ok, true);
 	const orchSession = spawned.orchestratorSession;
-	assert.match(spawned.attachCommand ?? "", /^tmux -L choregos attach -t /, `attachCommand must use the dedicated socket: ${spawned.attachCommand}`);
+	assert.match(spawned.attachCommand ?? "", /^tmux -L choregos attach -t '/, `attachCommand must use the dedicated socket: ${spawned.attachCommand}`);
 
 	// Wait for the pane to die (remain-on-exit keeps the window with pane_dead=1).
 	const died = await waitFor(
@@ -402,7 +402,7 @@ test("Phase 0: dedicated tmux socket isolates choregos sessions from the persona
 	const { runDir, state } = await stateMod.createRun(projectDir, config, "socket isolation", "sock-iso-1");
 	const spawned = await orch.spawnDetachedOrchestrator({ config, cwd: projectDir, runDir, state });
 	assert.equal(spawned.ok, true);
-	assert.match(spawned.attachCommand ?? "", /tmux -L choregos attach -t orch-sock-iso-1/);
+	assert.match(spawned.attachCommand ?? "", /tmux -L choregos attach -t '=orch-sock-iso-1'/);
 
 	// A workflow subagent step launched via production runStep lands on -L choregos.
 	// (Quick-exiting fake pi: the step must not block this test.)
@@ -444,6 +444,75 @@ test("Phase 0: dedicated tmux socket isolates choregos sessions from the persona
 	const personalAlive = tmuxEnv.tmuxOnSocket("default", ["has-session", "-t", "=personal-dev"]);
 	assert.equal(personalAlive.status, 0, "personal-dev on the default socket must survive killing the choregos server");
 	tmuxEnv.tmuxOnSocket("default", ["kill-server"]);
+
+	cleanupDir(projectDir);
+	cleanupDir(runsBase);
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 2: Real isolated `-L choregos` tmux verification of the exact-match,
+// single-quoted attach commands (verbatim /bin/zsh execution + literal "=" names).
+// ---------------------------------------------------------------------------
+
+test("formatAttachCommand works verbatim under /bin/zsh against the real isolated choregos tmux server", async (t) => {
+	const tmuxEnv = isolatedTmuxEnv();
+	t.after(() => tmuxEnv.killServer());
+	const { formatAttachCommand } = await import("../lib/tmux.mjs");
+
+	// cg-demo with two windows, a decoy session, and a literal "=eq-demo" session.
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "cg-demo", "-n", "winA", "sleep 300"]).status, 0);
+	assert.equal(tmuxEnv.tmux(["new-window", "-t", "=cg-demo", "-n", "winB", "sleep 300"]).status, 0);
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "cg-demo-2", "-n", "other", "sleep 300"]).status, 0);
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "=eq-demo", "sleep 300"]).status, 0);
+
+	// Exact expected formatting for the session:window target.
+	const cmd = formatAttachCommand("cg-demo:winB");
+	assert.equal(cmd, "tmux -L choregos select-window -t '=cg-demo:winB' && tmux -L choregos attach -t '=cg-demo'");
+
+	// Execute the verbatim select-window half under /bin/zsh (EQUALS expansion host).
+	const selHalf = cmd.split(" && ")[0];
+	const zsh = spawnSync("/bin/zsh", ["-c", selHalf], { env: tmuxEnv.env, encoding: "utf8" });
+	if (zsh.error?.code === "ENOENT") {
+		// zsh not installed: bash still exercises the quoting.
+		const sh = spawnSync("/bin/bash", ["-c", selHalf], { env: tmuxEnv.env, encoding: "utf8" });
+		assert.equal(sh.status, 0, `select-window must exit 0: ${sh.stderr}`);
+		assert.equal(sh.stderr ?? "", "");
+	} else {
+		assert.equal(zsh.status, 0, `select-window must exit 0 under zsh: ${zsh.stderr}`);
+		assert.equal(zsh.stderr ?? "", "");
+	}
+
+	// cg-demo's active window switched to winB; the decoy session is untouched.
+	// (display-message -p needs an attached client, so read window_active instead.)
+	const activeOf = (session) => {
+		const res = tmuxEnv.tmux(["list-windows", "-t", `=${session}`, "-F", "#{window_active}\t#{window_name}"]);
+		assert.equal(res.status, 0, `list-windows failed for ${session}: ${res.stderr}`);
+		const line = res.stdout.split("\n").find((l) => l.startsWith("1\t"));
+		return line ? line.split("\t")[1] : "";
+	};
+	assert.equal(activeOf("cg-demo"), "winB", "select-window must switch cg-demo to winB");
+	assert.equal(activeOf("cg-demo-2"), "other", "cg-demo-2 must be untouched");
+
+	// Exact-match semantics on the real server: '==eq-demo' matches literal "=eq-demo",
+	// '=cg-demo' matches exactly, and the prefix '=cg-dem' must NOT match.
+	assert.equal(tmuxEnv.tmux(["has-session", "-t", "==eq-demo"]).status, 0, "'==eq-demo' must exact-match the literal '=eq-demo' session");
+	assert.equal(tmuxEnv.tmux(["has-session", "-t", "=cg-demo"]).status, 0, "'=cg-demo' must exact-match 'cg-demo'");
+	assert.notEqual(tmuxEnv.tmux(["has-session", "-t", "=cg-dem"]).status, 0, "'=cg-dem' must NOT prefix-match 'cg-demo'");
+
+	// workflowStatus prints single-quoted dedicated-socket attach hints.
+	const stateMod = await loadTs("lib/state.ts");
+	const wf = await loadTs("lib/workflow.ts");
+	const projectDir = makeTempDir("wf-proj-");
+	const runsBase = makeTempDir("wf-runs-");
+	const config = await testConfig({ runsDir: join(runsBase, "runs") });
+	config.workflow.runsDir = join(runsBase, "runs");
+	const { runDir, state } = await stateMod.createRun(projectDir, config, "quoting test", "quote-1");
+	state.orchestrator = { tmuxSession: `orch-quote-1`, pid: 424242, launchMode: "detached" };
+	await stateMod.saveState(runDir, state);
+	const status = await wf.workflowStatus({ config, cwd: projectDir, runId: "quote-1" });
+	assert.equal(status.found, true);
+	assert.match(status.text, /tmux -L choregos attach -t '=orch-quote-1'/, `orchestrator hint must be single-quoted: ${status.text}`);
+	assert.match(status.text, new RegExp(`tmux -L choregos attach -t '=${state.tmuxSession.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`), `run-session hint must be single-quoted: ${status.text}`);
 
 	cleanupDir(projectDir);
 	cleanupDir(runsBase);

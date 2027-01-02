@@ -29,7 +29,7 @@ import {
 	writeFileAtomic,
 } from "./state-core.mjs";
 import {
-	formatTmuxAttach,
+	formatAttachCommand,
 	hasSession,
 	isValidPane,
 	isValidSession,
@@ -257,7 +257,7 @@ export async function spawnDetachedOrchestrator({ config, cwd, runDir, state, mo
 		tmuxPaneId: paneId,
 		pid: pid ?? -1,
 		model,
-		attachCommand: formatTmuxAttach(config, orchSession),
+		attachCommand: formatAttachCommand(orchSession, config),
 	};
 }
 
@@ -461,7 +461,7 @@ export async function resumeOrchestrator({
 		resumedCount,
 		sessionId,
 		mode,
-		attachCommand: formatTmuxAttach(config, orchSession),
+		attachCommand: formatAttachCommand(orchSession, config),
 	};
 }
 

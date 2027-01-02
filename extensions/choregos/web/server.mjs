@@ -15,6 +15,7 @@ import { defaultConfig } from "../lib/config-core.mjs";
 import { isProcessAlive, isSafeRunId, runsRoot } from "../lib/state-core.mjs";
 import {
 	capturePane,
+	formatAttachCommand,
 	isWorkflowManagedSession,
 	killProcessGroup,
 	killSession,
@@ -435,7 +436,9 @@ export function createViewerServer(options = {}) {
 				const target = url.searchParams.get("target") ?? "";
 				const lines = Number.parseInt(url.searchParams.get("lines") ?? "250", 10);
 				const guard = guardTmuxTarget(config, target);
-				if (!guard.ok) return sendText(res, 403, guard.error);
+				if (!guard.ok) {
+					return sendText(res, 403, guard.error);
+				}
 				try {
 					const text = capturePane(config, target, Number.isFinite(lines) ? lines : 250);
 					return sendJson(res, 200, { target, lines: Number.isFinite(lines) ? lines : 250, text });
@@ -477,17 +480,26 @@ export function createViewerServer(options = {}) {
 
 			if (req.method === "POST" && path === "/api/tmux/open") {
 				const body = await parseBody(req);
-				const guard = guardTmuxTarget(config, `${body.session ?? ""}${body.window ? `:${body.window}` : ""}`);
-				if (!guard.ok) return sendText(res, 403, guard.error);
+				const rawTarget = `${body.session ?? ""}${body.window ? `:${body.window}` : ""}`;
+				const guard = guardTmuxTarget(config, rawTarget, { notFoundForMissingTarget: true });
+				if (!guard.ok) {
+					// 404 with JSON body (includes attachCommand), or 403 as text.
+					if (guard.status === 404) {
+						return sendJson(res, 404, { error: guard.error, ...(guard.attachCommand ? { attachCommand: guard.attachCommand } : {}) });
+					}
+					return sendText(res, 403, guard.error);
+				}
 				try {
 					const result = openInTerminal(config, {
-						session: body.session,
-						window: body.window,
+						session: guard.parsed.session,
+						window: guard.parsed.window,
 						mode: body.mode === "switch-client" ? "switch-client" : "terminal",
 						terminalPreference: body.terminal ?? config.viewer?.terminal,
-						inventory: listTmuxInventory(config),
+						inventory: guard.inventory,
 					});
-					if (!result.ok) return sendJson(res, result.status ?? 500, { error: result.error });
+					if (!result.ok) {
+						return sendJson(res, result.status ?? 500, { error: result.error, ...(result.attachCommand ? { attachCommand: result.attachCommand } : {}) });
+					}
 					return sendJson(res, 200, result);
 				} catch (error) {
 					return sendText(res, 400, error instanceof Error ? error.message : String(error));
@@ -498,7 +510,9 @@ export function createViewerServer(options = {}) {
 				const body = await parseBody(req);
 				const target = String(body.target ?? "");
 				const guard = guardTmuxTarget(config, target);
-				if (!guard.ok) return sendText(res, 403, guard.error);
+				if (!guard.ok) {
+					return sendText(res, 403, guard.error);
+				}
 				try {
 					const result = sendToPane(config, { target, text: body.text, key: body.key, enter: body.enter !== false });
 					return sendJson(res, 200, result);
@@ -658,14 +672,14 @@ export function createViewerServer(options = {}) {
 	};
 }
 
-function guardTmuxTarget(config, target) {
+function guardTmuxTarget(config, target, opts = {}) {
 	let parsed;
 	try {
 		parsed = parseTmuxTarget(target);
 	} catch (error) {
-		return { ok: false, error: `Forbidden: ${error instanceof Error ? error.message : String(error)}` };
+		return { ok: false, status: 403, error: `Forbidden: ${error instanceof Error ? error.message : String(error)}` };
 	}
-	const inventory = listTmuxInventory(config);
+	const inventory = opts.inventory ?? listTmuxInventory(config);
 	const guardOpts = {
 		inventory,
 		orchestratorPrefix: config.tmux?.orchestratorPrefix ?? "orch",
@@ -675,27 +689,41 @@ function guardTmuxTarget(config, target) {
 	// Bare pane targets ("%M"): resolve the owning session from the inventory.
 	if (!session && parsed.pane) {
 		const paneEntry = (inventory.panes ?? []).find((p) => p.paneId === parsed.pane);
-		if (!paneEntry) return { ok: false, error: `Forbidden: pane ${parsed.pane} not found` };
+		if (!paneEntry) return { ok: false, status: 403, error: `Forbidden: pane ${parsed.pane} not found` };
 		session = paneEntry.sessionName;
 	}
 	if (!session || !isWorkflowManagedSession(session, guardOpts)) {
-		return { ok: false, error: "Forbidden: session is not workflow-managed" };
+		return { ok: false, status: 403, error: "Forbidden: session is not workflow-managed" };
 	}
 	// Explicit @N window / %M pane ids must belong to a workflow-managed session
 	// in the live inventory (blocks "cg-fake:%99" style cross-session targeting).
 	if (parsed.window?.startsWith("@")) {
 		const win = (inventory.windows ?? []).find((w) => w.windowId === parsed.window);
 		if (!win || win.sessionName !== session) {
-			return { ok: false, error: `Forbidden: window ${parsed.window} does not belong to session ${session}` };
+			// 404 semantics when notFoundForMissingTarget is set: the window doesn't exist
+			// on a workflow-managed session (return 404 with attachCommand instead of 403).
+			if (opts.notFoundForMissingTarget && win === undefined) {
+				const sessionLive = (inventory.sessions ?? []).some((s) => s.name === session);
+				return {
+					ok: false,
+					status: 404,
+					error: sessionLive
+						? `tmux window "${parsed.window}" is not open in session "${session}".`
+						: `tmux session "${session}" is not running.`,
+					attachCommand: formatAttachCommand(session, config),
+				};
+			}
+			return { ok: false, status: 403, error: `Forbidden: window ${parsed.window} does not belong to session ${session}` };
 		}
 	}
 	if (parsed.pane && parsed.session) {
 		const pane = (inventory.panes ?? []).find((p) => p.paneId === parsed.pane);
 		if (!pane || pane.sessionName !== session) {
-			return { ok: false, error: `Forbidden: pane ${parsed.pane} does not belong to session ${session}` };
+			return { ok: false, status: 403, error: `Forbidden: pane ${parsed.pane} does not belong to session ${session}` };
 		}
 	}
-	return { ok: true, parsed };
+	// Normalize parsed: strip leading '=', populate session.
+	return { ok: true, parsed: { ...parsed, session }, inventory };
 }
 
 export { timingSafeEqualStr, isLocalHost };

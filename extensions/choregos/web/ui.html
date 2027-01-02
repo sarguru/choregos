@@ -128,7 +128,13 @@ async function api(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(text || `HTTP ${res.status}`);
+    // JSON error bodies ({"error":"..."}) are rendered as a clean message, not raw JSON.
+    let message = text;
+    try {
+      const parsed = text ? JSON.parse(text) : null;
+      if (parsed && typeof parsed.error === "string") message = parsed.error;
+    } catch { /* not JSON: use the raw text */ }
+    throw new Error(message || `HTTP ${res.status}`);
   }
   return res.json();
 }
@@ -216,7 +222,7 @@ function renderCards() {
           s.wfRole ? el("span", { class: "pill" }, `role=${s.wfRole}`) : null,
           s.wfRunId ? el("span", { class: "runid" }, `run ${s.wfRunId}`) : null),
         el("div", { class: "actions" },
-          el("button", { onclick: () => tmuxOpen(s.name) }, "Open"),
+          el("button", { onclick: () => { const t = parsePaneTarget(s.name); if (t) tmuxOpen(t.session, t.window); } }, "Open"),
           el("button", { onclick: () => copyText(attachCommandFor(s.name)) }, "Copy tmux attach"),
           el("button", { class: "danger", onclick: () => tmuxKillSession(s.name) }, "Kill session"))));
     }
@@ -251,11 +257,11 @@ function renderCard(run) {
     : null;
   const preview = run.lastLines?.length ? el("div", { class: "preview" }, run.lastLines.join("\n")) : null;
   const actions = el("div", { class: "actions" },
-    run.primaryTmuxTarget ? el("button", { onclick: () => tmuxOpen(run.primaryTmuxTarget.split(":")[0], run.primaryTmuxTarget.includes(":") ? run.primaryTmuxTarget.split(":")[1] : undefined) },
+    run.primaryTmuxTarget ? el("button", { onclick: () => { const t = parsePaneTarget(run.primaryTmuxTarget); if (t) tmuxOpen(t.session, t.window); } },
       // Match against the run's ACTUAL subagent session name (tmux.sessionPrefix
       // may be customized, so a hardcoded "cg-" prefix check mislabels targets).
       ACTIVE_PHASES.has(run.phase) && isAgentWindowTarget(run) ? "Open Agent Window" : "Open Orchestrator") : null,
-    run.secondaryTmuxTarget ? el("button", { onclick: () => tmuxOpen(run.secondaryTmuxTarget) }, "Orchestrator") : null,
+    run.secondaryTmuxTarget ? el("button", { onclick: () => { const t = parsePaneTarget(run.secondaryTmuxTarget); if (t) tmuxOpen(t.session, t.window); } }, "Orchestrator") : null,
     run.canResumeOrchestrator ? el("button", { onclick: () => resumeOrchestrator(run, "resume") }, "Resume Orchestrator") : null,
     run.primaryTmuxTarget ? el("button", { onclick: () => copyText(attachCommandFor(run.primaryTmuxTarget)) }, "Copy tmux attach") : null,
     el("button", { onclick: () => openDrawer(run) }, "Inspect"));
@@ -289,18 +295,40 @@ function isAgentWindowTarget(run) {
  * (`tmux -L <socket>`; never the user's default personal tmux server).
  * `tmux attach -t <session>:<window>` is NOT valid for showing a specific
  * window; select the window first, then attach to the session ("=" forces
- * exact-session matching).
+ * exact-session matching). POSIX single quotes neutralize every shell expansion
+ * (including zsh's EQUALS `=name` expansion).
  */
-function tmuxSocket() {
-  return state.snapshot?.tmuxSocket || "choregos";
+const SOCKET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function tmuxSocket(override) {
+  const candidate = override ?? (typeof state !== "undefined" ? state.snapshot?.tmuxSocket : undefined);
+  return typeof candidate === "string" && SOCKET_RE.test(candidate) ? candidate : "choregos";
 }
-function attachCommandFor(target) {
-  const cmd = `tmux -L ${tmuxSocket()}`;
-  if (target.includes(":")) {
-    const [s, w] = target.split(":");
-    return `${cmd} select-window -t ${s}:${w} && ${cmd} attach -t =${s}`;
+
+/** POSIX shell-quote (must stay identical to lib/tmux.mjs shQuote). */
+function shQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * Canonical shell-safe copy command for a tmux target (byte-for-byte parity with
+ * lib/tmux.mjs formatAttachCommand): single quotes neutralize every shell
+ * expansion, and the `=` prefix makes tmux exact-match the session instead of
+ * prefix-matching a longer name.
+ */
+function attachCommandFor(target, socketOverride) {
+  const cmd = `tmux -L ${tmuxSocket(socketOverride)}`;
+  const raw = String(target ?? "").trim();
+  if (!raw) return "";
+  const colon = raw.indexOf(":");
+  if (colon !== -1) {
+    const s = raw.slice(0, colon);
+    const w = raw.slice(colon + 1);
+    if (!s) return "";
+    if (w) return `${cmd} select-window -t ${shQuote(`=${s}:${w}`)} && ${cmd} attach -t ${shQuote(`=${s}`)}`;
+    return `${cmd} attach -t ${shQuote(`=${s}`)}`;
   }
-  return `${cmd} attach -t ${target}`;
+  return `${cmd} attach -t ${shQuote(`=${raw}`)}`;
 }
 
 function render() {
@@ -312,7 +340,9 @@ function render() {
 async function tmuxOpen(session, window) {
   try {
     const result = await api("/api/tmux/open", { method: "POST", body: JSON.stringify({ session, window, mode: "terminal" }) });
-    toast(result.note ?? `Opened ${result.app ?? "terminal"} → ${session}${window ? `:${window}` : ""}`);
+    if (result.note) { toast(result.note); return; }
+    const verb = result.detail === "focused" ? "Focused" : "Opened";
+    toast(`${verb} ${result.app ?? "terminal"} → ${session}${window ? `:${window}` : ""}`);
   } catch (error) { toast(`Open failed: ${error.message}`); }
 }
 
@@ -349,8 +379,63 @@ async function sendInput(target, text, key) {
   } catch (error) { toast(`Send failed: ${error.message}`); }
 }
 
-function copyText(text) {
-  navigator.clipboard?.writeText(text).then(() => toast("Copied: " + text), () => toast(text));
+/**
+ * Synchronous clipboard fallback for non-secure HTTP contexts (LAN IP, Tailscale
+ * hostnames) where `navigator.clipboard` is undefined. MUST run inside the user
+ * gesture — that is why async copyText() skips the Clipboard API in those contexts.
+ */
+function fallbackCopyText(text) {
+  let savedRange = null;
+  let previous = null;
+  const ta = document.createElement("textarea");
+  try {
+    previous = window.getSelection ? window.getSelection() : null;
+    if (previous && previous.rangeCount > 0) {
+      try { savedRange = previous.getRangeAt(0).cloneRange(); } catch { /* ignore */ }
+    }
+    ta.value = String(text);
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.left = "-1000px";
+    ta.style.opacity = "0";
+    document.body.append(ta);
+    ta.focus();
+    ta.select();
+    if (ta.setSelectionRange) ta.setSelectionRange(0, String(text).length);
+    return document.execCommand("copy") === true;
+  } catch {
+    return false;
+  } finally {
+    // ALWAYS clean up and restore the user's selection, even if execCommand threw.
+    try { ta.remove(); } catch { /* ignore */ }
+    if (savedRange && previous) {
+      try { previous.removeAllRanges(); previous.addRange(savedRange); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Copy text to the clipboard. Never throws: works in secure contexts via the
+ * async Clipboard API and everywhere else via a synchronous execCommand fallback.
+ */
+async function copyText(text) {
+  if (!text) return false;
+  const value = String(text);
+  if (window.isSecureContext && typeof navigator !== "undefined" && navigator?.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast("Copied: " + value);
+      return true;
+    } catch { /* fall through to the synchronous fallback */ }
+  }
+  // Non-secure contexts must stay SYNCHRONOUS so execCommand runs in the gesture.
+  if (fallbackCopyText(value)) {
+    toast("Copied: " + value);
+    return true;
+  }
+  toast("Copy failed — command: " + value, 8000);
+  return false;
 }
 
 /* ---------- Run actions ---------- */
@@ -430,8 +515,14 @@ function paneTargetsFor(run) {
 
 function parsePaneTarget(target) {
   if (!target) return null;
-  const [session, window] = target.split(":");
-  return { session, window: window || undefined };
+  const raw = String(target);
+  const colon = raw.indexOf(":");
+  // Split on the FIRST colon and strip a single leading "=" (exact-match prefix).
+  const sessionRaw = colon === -1 ? raw : raw.slice(0, colon);
+  const win = colon === -1 ? "" : raw.slice(colon + 1);
+  const session = sessionRaw.startsWith("=") ? sessionRaw.slice(1) : sessionRaw;
+  if (!session) return null;
+  return { session, window: win || undefined };
 }
 
 function renderDrawer() {
@@ -686,8 +777,8 @@ document.addEventListener("keydown", (event) => {
   } else if (event.key === "Enter" && state.selected) {
     openDrawer(state.selected);
   } else if (event.key === "o" && state.selected?.primaryTmuxTarget) {
-    const [s, w] = state.selected.primaryTmuxTarget.split(":");
-    tmuxOpen(s, w);
+    const t = parsePaneTarget(state.selected.primaryTmuxTarget);
+    if (t) tmuxOpen(t.session, t.window);
   } else if (event.key === "s") {
     const target = runs.find((r) => r.health === "stuck" || r.health === "needs_input");
     if (target) { state.selected = target; openDrawer(target); }
