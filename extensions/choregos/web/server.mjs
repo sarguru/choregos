@@ -440,7 +440,8 @@ export function createViewerServer(options = {}) {
 					const text = capturePane(config, target, Number.isFinite(lines) ? lines : 250);
 					return sendJson(res, 200, { target, lines: Number.isFinite(lines) ? lines : 250, text });
 				} catch (error) {
-					return sendText(res, 404, error instanceof Error ? error.message : String(error));
+					console.error("viewer: tmux pane capture failed:", error);
+					return sendText(res, 404, "Pane not found");
 				}
 			}
 
@@ -487,10 +488,18 @@ export function createViewerServer(options = {}) {
 						terminalPreference: body.terminal ?? config.viewer?.terminal,
 						inventory: listTmuxInventory(config),
 					});
-					if (!result.ok) return sendJson(res, result.status ?? 500, { error: result.error });
+					if (!result.ok) {
+						const status = result.status ?? 500;
+						if (status >= 500) {
+							console.error("viewer: tmux open failed:", result.error);
+							return sendJson(res, status, { error: "Failed to open terminal" });
+						}
+						return sendJson(res, status, { error: result.error });
+					}
 					return sendJson(res, 200, result);
 				} catch (error) {
-					return sendText(res, 400, error instanceof Error ? error.message : String(error));
+					console.error("viewer: tmux open failed:", error);
+					return sendText(res, 400, "Bad request");
 				}
 			}
 
@@ -503,7 +512,8 @@ export function createViewerServer(options = {}) {
 					const result = sendToPane(config, { target, text: body.text, key: body.key, enter: body.enter !== false });
 					return sendJson(res, 200, result);
 				} catch (error) {
-					return sendText(res, 400, error instanceof Error ? error.message : String(error));
+					console.error("viewer: tmux send failed:", error);
+					return sendText(res, 400, "Bad request");
 				}
 			}
 
@@ -603,7 +613,11 @@ export function createViewerServer(options = {}) {
 			return sendText(res, 404, "Not found");
 		} catch (error) {
 			console.error("viewer: request failed:", path, error);
-			return sendText(res, 500, error instanceof Error ? error.message : String(error));
+			if (res.headersSent) {
+				try { res.end(); } catch { /* ignore */ }
+				return;
+			}
+			return sendText(res, 500, "Internal server error");
 		}
 	});
 
@@ -664,7 +678,8 @@ function guardTmuxTarget(config, target) {
 	try {
 		parsed = parseTmuxTarget(target);
 	} catch (error) {
-		return { ok: false, error: `Forbidden: ${error instanceof Error ? error.message : String(error)}` };
+		console.error("viewer: invalid tmux target:", error);
+		return { ok: false, error: "Forbidden: invalid tmux target" };
 	}
 	const inventory = listTmuxInventory(config);
 	const guardOpts = {
