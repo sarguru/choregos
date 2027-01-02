@@ -5,11 +5,20 @@
  * standalone web viewer / CLI. Zero dependencies.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, openSync, readSync, closeSync, statSync, mkdirSync, readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { randomBytes } from "node:crypto";
-import { writeFileSync, chmodSync } from "node:fs";
 import { findBinary } from "./config-core.mjs";
 
 export const SESSION_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -111,9 +120,44 @@ export function formatTmuxAttach(config, target) {
 }
 
 /**
+ * UTF-8 locale forced into every tmux child environment.
+ *
+ * Under the C/POSIX locale (Linux containers, launchd jobs with LANG unset) tmux
+ * 3.x collapses the tab separators in `-F` format output, which would corrupt
+ * every machine-readable inventory/pane read. `C.UTF-8` exists on both Debian/
+ * Ubuntu and macOS, so it is the safest portable value.
+ */
+export const DEFAULT_UTF8_LOCALE = "C.UTF-8";
+const UTF8_LOCALE_RE = /utf-?8$/i;
+
+/** True when a locale value already selects a UTF-8 charset (e.g. "C.UTF-8", "en_US.UTF-8"). */
+function isUtf8Locale(value) {
+	return typeof value === "string" && UTF8_LOCALE_RE.test(value);
+}
+
+/**
+ * Return a COPY of `env` whose locale variables select UTF-8 (never mutates the
+ * input). POSIX precedence LC_ALL > LC_CTYPE > LANG decides whether a locale is
+ * already in effect; anything non-UTF-8 (missing, empty, C, POSIX) is upgraded.
+ * Values that are already UTF-8 are preserved untouched.
+ */
+export function ensureUtf8Locale(env = {}) {
+	const out = { ...env };
+	const effective = out.LC_ALL || out.LC_CTYPE || out.LANG || "";
+	if (isUtf8Locale(effective)) return out;
+	if (!out.LANG || !isUtf8Locale(out.LANG)) out.LANG = DEFAULT_UTF8_LOCALE;
+	if (out.LC_CTYPE && !isUtf8Locale(out.LC_CTYPE)) out.LC_CTYPE = DEFAULT_UTF8_LOCALE;
+	if (out.LC_ALL && !isUtf8Locale(out.LC_ALL)) out.LC_ALL = DEFAULT_UTF8_LOCALE;
+	return out;
+}
+
+/**
  * Copy of env with tmux CLIENT-binding vars removed (TMUX/TMUX_PANE would make
  * a nested tmux client join the parent server instead of resolving via
  * TMUX_TMPDIR / -L). TMUX_TMPDIR is PRESERVED: it isolates the socket path.
+ *
+ * Also normalizes the locale to UTF-8 so tmux `-F` output keeps its tab
+ * separators on every platform (env only: tmux argv is never modified).
  */
 export function cleanTmuxEnv(env = process.env) {
 	const out = {};
@@ -122,7 +166,7 @@ export function cleanTmuxEnv(env = process.env) {
 		if (value === undefined) continue;
 		out[key] = value;
 	}
-	return out;
+	return ensureUtf8Locale(out);
 }
 
 export function isValidSession(value) {
@@ -173,7 +217,12 @@ export function tmuxRun(config, args, opts = {}) {
 		...opts.spawn,
 		env: cleanTmuxEnv(opts.spawn?.env ?? process.env),
 	});
-	return { status: res.status ?? (res.error ? 1 : 0), stdout: res.stdout ?? "", stderr: res.stderr ?? "", error: res.error };
+	return {
+		status: res.status ?? (res.error ? 1 : 0),
+		stdout: res.stdout ?? "",
+		stderr: res.stderr ?? "",
+		error: res.error,
+	};
 }
 
 function tmuxOk(config, args) {
@@ -237,12 +286,22 @@ export function listTmuxInventory(config) {
 			wfModel: model && model !== "" ? model : undefined,
 		});
 	}
-	const wins = tmuxOk(config, ["list-windows", "-a", "-F", "#{session_name}\t#{window_id}\t#{window_name}\t#{@wf_step_id}"]);
+	const wins = tmuxOk(config, [
+		"list-windows",
+		"-a",
+		"-F",
+		"#{session_name}\t#{window_id}\t#{window_name}\t#{@wf_step_id}",
+	]);
 	if (wins) {
 		for (const line of wins.stdout.split("\n")) {
 			if (!line.trim()) continue;
 			const [sessionName, windowId, windowName, stepId] = line.split("\t");
-			inventory.windows.push({ sessionName, windowId, windowName, wfStepId: stepId && stepId !== "" ? stepId : undefined });
+			inventory.windows.push({
+				sessionName,
+				windowId,
+				windowName,
+				wfStepId: stepId && stepId !== "" ? stepId : undefined,
+			});
 		}
 	}
 	const panes = tmuxOk(config, [
@@ -303,7 +362,13 @@ export function tagTmuxSession(config, session, tags) {
  */
 export function paneStatus(config, windowId, expectedSession) {
 	if (!isValidWindow(windowId)) return undefined;
-	const res = tmuxOk(config, ["list-panes", "-t", windowId, "-F", "#{session_name}\t#{pane_id}\t#{pane_dead}\t#{pane_pid}"]);
+	const res = tmuxOk(config, [
+		"list-panes",
+		"-t",
+		windowId,
+		"-F",
+		"#{session_name}\t#{pane_id}\t#{pane_dead}\t#{pane_pid}",
+	]);
 	if (!res) return undefined;
 	const line = res.stdout.split("\n").find((l) => l.trim());
 	if (!line) return undefined;
@@ -413,7 +478,7 @@ function runAppleScript(script, args = []) {
 		status: res.status ?? (res.error ? 1 : 0),
 		stdout: res.stdout ?? "",
 		stderr: res.stderr ?? "",
-		error: res.error
+		error: res.error,
 	};
 }
 
@@ -426,11 +491,15 @@ function runAppleScript(script, args = []) {
  * @param {Object} opts - options object
  * @returns {Object} result with ok, status, error?, attachCommand?, etc.
  */
-export function openInTerminal(config, { session, window, mode = "terminal", terminalPreference, inventory, hooks, platform = process.platform } = {}) {
+export function openInTerminal(
+	config,
+	{ session, window, mode = "terminal", terminalPreference, inventory, hooks, platform = process.platform } = {},
+) {
 	// `hooks` allows tests to capture the generated osascript/open commands
 	// without touching real applications: { runAppleScript(script, args), openApp(app, file) }.
 	const runAs = hooks?.runAppleScript ?? ((script, args) => runAppleScript(script, args));
-	const openApp = hooks?.openApp ?? ((app, file) => spawnSync("/usr/bin/open", ["-a", app, file], { encoding: "utf8" }));
+	const openApp =
+		hooks?.openApp ?? ((app, file) => spawnSync("/usr/bin/open", ["-a", app, file], { encoding: "utf8" }));
 
 	if (!isValidSession(session)) throw new Error(`invalid tmux session: ${session}`);
 	const hasWindow = window !== undefined && window !== null && window !== "";
@@ -442,7 +511,12 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 	// Session existence check BEFORE touching any GUI app.
 	if (inventory !== undefined && inventory !== null) {
 		if (!inventory.available) {
-			return { ok: false, status: 404, error: "tmux server is not running (no live sessions).", attachCommand: copyCmd };
+			return {
+				ok: false,
+				status: 404,
+				error: "tmux server is not running (no live sessions).",
+				attachCommand: copyCmd,
+			};
 		}
 		if (!(inventory.sessions ?? []).some((s) => s.name === session)) {
 			return { ok: false, status: 404, error: `tmux session "${session}" is not running.`, attachCommand: copyCmd };
@@ -460,8 +534,10 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 			return {
 				ok: false,
 				status: 404,
-				error: (sel.stderr ?? sel.error?.message ?? "").trim() || `tmux window "${window}" not found in session "${session}".`,
-				attachCommand: formatAttachCommand(session, config)
+				error:
+					(sel.stderr ?? sel.error?.message ?? "").trim() ||
+					`tmux window "${window}" not found in session "${session}".`,
+				attachCommand: formatAttachCommand(session, config),
 			};
 		}
 	}
@@ -480,11 +556,19 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 		}
 		const client = inv?.clients?.find((c) => c.sessionName)?.tty;
 		if (!client) {
-			return { ok: false, status: 409, error: "No attached tmux client to switch (open a tmux client first, or use terminal mode)." };
+			return {
+				ok: false,
+				status: 409,
+				error: "No attached tmux client to switch (open a tmux client first, or use terminal mode).",
+			};
 		}
 		const res = tmuxRun(config, ["switch-client", "-c", client, "-t", `=${session}`]);
 		if (res.status !== 0) {
-			return { ok: false, status: 409, error: (res.stderr ?? res.error?.message ?? "").trim() || "tmux switch-client failed" };
+			return {
+				ok: false,
+				status: 409,
+				error: (res.stderr ?? res.error?.message ?? "").trim() || "tmux switch-client failed",
+			};
 		}
 		return { ok: true, mode: "switch-client", session };
 	}
@@ -495,7 +579,7 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 			ok: false,
 			status: 501,
 			error: "Open in Terminal is only supported on macOS. Copy and run the tmux attach command manually.",
-			attachCommand: copyCmd
+			attachCommand: copyCmd,
 		};
 	}
 
@@ -527,7 +611,7 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 			"  set targetSession to item 1 of argv",
 			"  set attachCmd to item 2 of argv",
 			"  set ttyList to my splitList(item 3 of argv)",
-			"  tell application \"Terminal\"",
+			'  tell application "Terminal"',
 			"    activate",
 			"    if (count of ttyList) > 0 then",
 			"      repeat with w in windows",
@@ -540,25 +624,31 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 			"              end try",
 			"              set index of w to 1",
 			"              set frontmost of w to true",
-			"              return \"focused\"",
+			'              return "focused"',
 			"            end if",
 			"          end try",
 			"        end repeat",
 			"      end repeat",
 			"    end if",
 			"    do script attachCmd",
-			"    return \"opened\"",
+			'    return "opened"',
 			"  end tell",
 			"end run",
 			"",
 			"on splitList(textValue)",
-			"  if textValue is \"\" then return {}",
+			'  if textValue is "" then return {}',
 			"  return paragraphs of textValue",
 			"end splitList",
 		].join("\n");
 		const res = runAs(script, [session, attachCmd, attachedTtys.join("\n")]);
 		if (res.status === 0) {
-			return { ok: true, mode: "terminal", app: "Terminal", detail: (res.stdout ?? "").trim() || "opened", attachCommand: attachCmd };
+			return {
+				ok: true,
+				mode: "terminal",
+				app: "Terminal",
+				detail: (res.stdout ?? "").trim() || "opened",
+				attachCommand: attachCmd,
+			};
 		}
 		// Fallback (e.g. macOS Automation permission denied, -1743): self-cleaning .command launcher.
 		const file = writeCommandFile(commandFileBody(attachCmd));
@@ -568,7 +658,7 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 				ok: false,
 				status: 500,
 				error: `Failed to open Terminal (${(res.stderr ?? res.error?.message ?? "").trim() || res.status}; open fallback: ${(openRes.stderr ?? openRes.error?.message ?? "").trim() || openRes.status})`,
-				attachCommand: copyCmd
+				attachCommand: copyCmd,
 			};
 		}
 		return {
@@ -577,8 +667,7 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 			app: "Terminal",
 			fallback: true,
 			attachCommand: attachCmd,
-			note:
-				"Opened a new Terminal window via .command fallback. To let the viewer focus existing Terminal tabs, grant Automation permission to Terminal.app when macOS prompts.",
+			note: "Opened a new Terminal window via .command fallback. To let the viewer focus existing Terminal tabs, grant Automation permission to Terminal.app when macOS prompts.",
 		};
 	}
 
@@ -588,16 +677,22 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 		const script = [
 			"on run argv",
 			"  set itermCmd to item 1 of argv",
-			"  tell application \"iTerm\"",
+			'  tell application "iTerm"',
 			"    activate",
 			"    create window with default profile command itermCmd",
-			"    return \"opened\"",
+			'    return "opened"',
 			"  end tell",
 			"end run",
 		].join("\n");
 		const res = runAs(script, [itermCmd]);
 		if (res.status === 0) {
-			return { ok: true, mode: "terminal", app: "iTerm", detail: (res.stdout ?? "").trim() || "opened", attachCommand: attachCmd };
+			return {
+				ok: true,
+				mode: "terminal",
+				app: "iTerm",
+				detail: (res.stdout ?? "").trim() || "opened",
+				attachCommand: attachCmd,
+			};
 		}
 		const file = writeCommandFile(commandFileBody(attachCmd));
 		const openRes = openApp("iTerm", file);
@@ -606,7 +701,7 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 				ok: false,
 				status: 500,
 				error: `Failed to open iTerm (${(res.stderr ?? res.error?.message ?? "").trim() || res.status}; open fallback: ${(openRes.stderr ?? openRes.error?.message ?? "").trim() || openRes.status})`,
-				attachCommand: copyCmd
+				attachCommand: copyCmd,
 			};
 		}
 		return { ok: true, mode: "terminal", app: "iTerm", fallback: true, attachCommand: attachCmd };
@@ -620,7 +715,7 @@ export function openInTerminal(config, { session, window, mode = "terminal", ter
 				ok: false,
 				status: 500,
 				error: `Failed to open Ghostty (${(openRes.stderr ?? openRes.error?.message ?? "").trim() || openRes.status})`,
-				attachCommand: copyCmd
+				attachCommand: copyCmd,
 			};
 		}
 		return { ok: true, mode: "terminal", app: "Ghostty", fallback: true, attachCommand: attachCmd };

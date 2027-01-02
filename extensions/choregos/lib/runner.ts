@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { homedir } from "node:os";
 import type { AgyRole, PiRole, RoleConfig, WorkflowConfig } from "./config.js";
 import { findBinary } from "./config-core.mjs";
 import { killProcessGroup, readTailBytes, resolveTmuxBin, tagTmuxSession, tmuxRun } from "./tmux.mjs";
@@ -30,7 +30,12 @@ export interface StepOptions {
 	signal?: AbortSignal;
 	onUpdate?: (text: string) => void;
 	/** Called once the step is launched (tmux window/pane ids known). */
-	onLaunched?: (info: { tmuxSession?: string; tmuxWindow?: string; tmuxWindowId?: string; tmuxPaneId?: string }) => void | Promise<void>;
+	onLaunched?: (info: {
+		tmuxSession?: string;
+		tmuxWindow?: string;
+		tmuxWindowId?: string;
+		tmuxPaneId?: string;
+	}) => void | Promise<void>;
 	extraTitle?: string;
 }
 
@@ -297,7 +302,11 @@ export function parseAgyOutput(raw: string): {
 	if (resultObj && typeof resultObj === "object") {
 		obj = resultObj;
 	} else if (sawStreamEvent) {
-		return { text: "", error: "agy stream ended without a result event", ...(conversationId ? { conversationId } : {}) };
+		return {
+			text: "",
+			error: "agy stream ended without a result event",
+			...(conversationId ? { conversationId } : {}),
+		};
 	} else {
 		try {
 			obj = JSON.parse(trimmed);
@@ -360,19 +369,9 @@ function buildShellCommand(
 		const extras = r.extraArgs ?? [];
 		// Live streaming by default; respect an explicit --output-format in extraArgs.
 		const hasOutputFormat = extras.some((a) => a === "--output-format" || a.startsWith("--output-format="));
-		const parts: string[] = [
-			shQuote(agy),
-			"-p",
-			`"$(cat ${shQuote(promptPath)})"`,
-		];
+		const parts: string[] = [shQuote(agy), "-p", `"$(cat ${shQuote(promptPath)})"`];
 		if (!hasOutputFormat) parts.push("--output-format", "stream-json");
-		parts.push(
-			"--print-timeout",
-			shQuote(`${timeoutMin}m`),
-			"--model",
-			shQuote(r.model),
-			"--disable-slash-commands",
-		);
+		parts.push("--print-timeout", shQuote(`${timeoutMin}m`), "--model", shQuote(r.model), "--disable-slash-commands");
 		if (r.effort) parts.push("--effort", shQuote(r.effort));
 		if (r.settings) parts.push("--settings", shQuote(JSON.stringify(r.settings)));
 		if (schemaPath) parts.push("--json-schema", shQuote(schemaPath));
@@ -418,11 +417,45 @@ function launchInTmux(
 	let create: { status: number | null; stdout: string; stderr: string; error?: Error };
 	const has = tmuxRun(opts.config, ["has-session", "-t", `=${sessionName}`]);
 	if (has.status !== 0) {
-		create = tmuxRun(opts.config, ["new-session", "-d", "-s", sessionName, "-n", windowName, "-c", opts.cwd, "-P", "-F", "#{window_id}\t#{pane_id}", shellCmd]);
-		if (create.status !== 0) return { launched: false, error: create.stderr || (create.error as Error | undefined)?.message || "tmux new-session failed" };
+		create = tmuxRun(opts.config, [
+			"new-session",
+			"-d",
+			"-s",
+			sessionName,
+			"-n",
+			windowName,
+			"-c",
+			opts.cwd,
+			"-P",
+			"-F",
+			"#{window_id}\t#{pane_id}",
+			shellCmd,
+		]);
+		if (create.status !== 0)
+			return {
+				launched: false,
+				error: create.stderr || (create.error as Error | undefined)?.message || "tmux new-session failed",
+			};
 	} else {
-		create = tmuxRun(opts.config, ["new-window", "-d", "-t", `=${sessionName}`, "-n", windowName, "-c", opts.cwd, "-P", "-F", "#{window_id}\t#{pane_id}", shellCmd]);
-		if (create.status !== 0) return { launched: false, error: create.stderr || (create.error as Error | undefined)?.message || "tmux new-window failed" };
+		create = tmuxRun(opts.config, [
+			"new-window",
+			"-d",
+			"-t",
+			`=${sessionName}`,
+			"-n",
+			windowName,
+			"-c",
+			opts.cwd,
+			"-P",
+			"-F",
+			"#{window_id}\t#{pane_id}",
+			shellCmd,
+		]);
+		if (create.status !== 0)
+			return {
+				launched: false,
+				error: create.stderr || (create.error as Error | undefined)?.message || "tmux new-window failed",
+			};
 	}
 	const [windowId, paneId] = (create.stdout || "").trim().split("\t");
 	// Tag the run session so external tools (web viewer) can link it to its run.
@@ -432,7 +465,14 @@ function launchInTmux(
 		"@wf_run_dir": opts.runDir,
 	});
 	if (opts.config.tmux.remainOnExit) {
-		tmuxRun(opts.config, ["set-option", "-w", "-t", windowId || `${sessionName}:${windowName}`, "remain-on-exit", "on"]);
+		tmuxRun(opts.config, [
+			"set-option",
+			"-w",
+			"-t",
+			windowId || `${sessionName}:${windowName}`,
+			"remain-on-exit",
+			"on",
+		]);
 	}
 	return { launched: true, windowId: windowId || undefined, paneId: paneId || undefined };
 }
@@ -786,7 +826,7 @@ exit $code
 	const status = timedOut ? "timed_out" : aborted ? "aborted" : error ? "failed" : "completed";
 	// Preserve the launch-backfilled `pid` field: this final overwrite replaces
 	// step.json wholesale and would otherwise drop the PID written at launch.
-	let existingPid;
+	let existingPid: number | undefined;
 	try {
 		const prev = JSON.parse(await readFile(metaPath, "utf8"));
 		if (Number.isFinite(prev?.pid) && prev.pid > 0) existingPid = prev.pid;
@@ -843,9 +883,11 @@ exit $code
 		...(tmuxWindowId ? { tmuxWindowId } : {}),
 		...(tmuxPaneId ? { tmuxPaneId } : {}),
 	};
-	await writeFile(resolve(opts.stepDir, "result.json"), JSON.stringify({ ...result, text: undefined }, null, 2), "utf8").catch(
-		() => {},
-	);
+	await writeFile(
+		resolve(opts.stepDir, "result.json"),
+		JSON.stringify({ ...result, text: undefined }, null, 2),
+		"utf8",
+	).catch(() => {});
 	await writeFile(resolve(opts.stepDir, "output.md"), text || "", "utf8").catch(() => {});
 	return result;
 }

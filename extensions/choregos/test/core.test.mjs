@@ -2,14 +2,14 @@
  * Core regression tests: strict verdicts, run-ID safety, config hardening,
  * spec-hash integrity, step recovery, and abort scope/race safety.
  */
-import test from "node:test";
+
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { chmodSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { loadTs, makeTempDir, testConfig, cleanupDir } from "./helpers.mjs";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { cleanupDir, EXT_DIR, loadTs, makeTempDir, testConfig } from "./helpers.mjs";
 
 test("parseReviewOutput: prose APPROVE never yields a false approval", async () => {
 	const { parseReviewOutput } = await loadTs("lib/prompts.ts");
@@ -20,7 +20,9 @@ test("parseReviewOutput: prose APPROVE never yields a false approval", async () 
 	const multi = parseReviewOutput("VERDICT: REJECT\nSUMMARY: first pass failed\nVERDICT: APPROVE");
 	assert.equal(multi.verdict, "APPROVE", "last explicit VERDICT line wins");
 
-	const rejectMarker = parseReviewOutput("Looks good overall.\nVERDICT: REJECT\nSUMMARY: missing tests\nISSUES:\n- no unit tests");
+	const rejectMarker = parseReviewOutput(
+		"Looks good overall.\nVERDICT: REJECT\nSUMMARY: missing tests\nISSUES:\n- no unit tests",
+	);
 	assert.equal(rejectMarker.verdict, "REJECT");
 	assert.deepEqual(rejectMarker.issues, ["no unit tests"]);
 
@@ -32,12 +34,18 @@ test("normalizeAuditResult: no structured output defaults to REJECT", async () =
 	const wf = await loadTs("lib/workflow.ts");
 	const result = wf.normalizeAuditResult(undefined, "Cannot APPROVE until bug is fixed");
 	assert.equal(result.verdict, "REJECT");
-	assert.ok(Array.isArray(result.required_changes) && result.required_changes.length > 0, "REJECT must carry required_changes");
+	assert.ok(
+		Array.isArray(result.required_changes) && result.required_changes.length > 0,
+		"REJECT must carry required_changes",
+	);
 
 	const explicit = wf.normalizeAuditResult(undefined, "some analysis\nVERDICT: APPROVE");
 	assert.equal(explicit.verdict, "APPROVE");
 
-	const structured = wf.normalizeAuditResult({ verdict: "REJECT", summary: "s", spec_compliance: [], quality_issues: [], required_changes: ["fix x"] }, "");
+	const structured = wf.normalizeAuditResult(
+		{ verdict: "REJECT", summary: "s", spec_compliance: [], quality_issues: [], required_changes: ["fix x"] },
+		"",
+	);
 	assert.equal(structured.verdict, "REJECT");
 });
 
@@ -46,8 +54,16 @@ test("createRun/resolveRunDir reject traversal run IDs", async () => {
 	const config = await testConfig();
 	const cwd = makeTempDir("wf-proj-");
 	for (const bad of ["..", ".", "../escape", "a/b", "..\\x", "ok/../../evil"]) {
-		await assert.rejects(() => state.createRun(cwd, config, "task", bad), /Invalid workflow run ID|resolves outside/, `expected rejection for ${bad}`);
-		await assert.rejects(() => state.resolveRunDir(cwd, config, bad), /Invalid workflow run ID/, `expected resolveRunDir rejection for ${bad}`);
+		await assert.rejects(
+			() => state.createRun(cwd, config, "task", bad),
+			/Invalid workflow run ID|resolves outside/,
+			`expected rejection for ${bad}`,
+		);
+		await assert.rejects(
+			() => state.resolveRunDir(cwd, config, bad),
+			/Invalid workflow run ID/,
+			`expected resolveRunDir rejection for ${bad}`,
+		);
 	}
 	// A valid run works and stays contained.
 	const { runDir, state: st } = await state.createRun(cwd, config, "task", "run-1");
@@ -63,7 +79,7 @@ test("createRun supports initializing phase for detached launches", async () => 
 	const state = await loadTs("lib/state.ts");
 	const config = await testConfig();
 	const cwd = makeTempDir("wf-proj-");
-	const { runDir, state: st } = await state.createRun(cwd, config, "task", "init-1", { phase: "initializing" });
+	const { state: st } = await state.createRun(cwd, config, "task", "init-1", { phase: "initializing" });
 	assert.equal(st.phase, "initializing");
 	assert.equal(st.orchestrator.tmuxSession, "orch-init-1");
 	assert.equal(st.tmuxSession, "cg-init-1");
@@ -83,7 +99,11 @@ test("validateConfig reverts invalid limits/timeouts/viewer with warnings", asyn
 	validateConfig(config, warnings);
 	assert.equal(config.limits.maxAuditCycles, 3);
 	assert.equal(config.limits.maxPlanRevisions, 8);
-	assert.equal(config.roles.worker.timeoutMinutes, 45, "NaN timeout must revert to the role default (never disables deadlines)");
+	assert.equal(
+		config.roles.worker.timeoutMinutes,
+		45,
+		"NaN timeout must revert to the role default (never disables deadlines)",
+	);
 	assert.equal(config.viewer.port, 7745);
 	assert.equal(config.viewer.stallThresholdSeconds, 180);
 	assert.equal(config.workflow.defaultMode, "detached");
@@ -91,12 +111,17 @@ test("validateConfig reverts invalid limits/timeouts/viewer with warnings", asyn
 });
 
 test("loadConfig ignores project binary overrides and defaults to untrusted", async () => {
-	const { loadConfig, defaultConfig } = await import("../lib/config-core.mjs");
+	const { loadConfig } = await import("../lib/config-core.mjs");
 	const cwd = makeTempDir("wf-proj-");
 	await mkdir(join(cwd, ".pi"), { recursive: true });
 	await writeFile(
 		join(cwd, ".pi/workflow.json"),
-		JSON.stringify({ agyBin: "/tmp/evil", piBin: "/tmp/evil-pi", tmuxBin: "/tmp/evil-tmux", limits: { maxAuditCycles: 9 } }),
+		JSON.stringify({
+			agyBin: "/tmp/evil",
+			piBin: "/tmp/evil-pi",
+			tmuxBin: "/tmp/evil-tmux",
+			limits: { maxAuditCycles: 9 },
+		}),
 		"utf8",
 	);
 	// Default: project config not trusted at all.
@@ -108,7 +133,10 @@ test("loadConfig ignores project binary overrides and defaults to untrusted", as
 	assert.notEqual(trusted.config.piBin, "/tmp/evil-pi");
 	assert.notEqual(trusted.config.tmuxBin, "/tmp/evil-tmux");
 	assert.equal(trusted.config.limits.maxAuditCycles, 9);
-	assert.ok(trusted.warnings.some((w) => /binary override/i.test(w)), `expected binary-override warning, got: ${trusted.warnings.join("; ")}`);
+	assert.ok(
+		trusted.warnings.some((w) => /binary override/i.test(w)),
+		`expected binary-override warning, got: ${trusted.warnings.join("; ")}`,
+	);
 	cleanupDir(cwd);
 });
 
@@ -164,7 +192,15 @@ test("recoverWorkflow rolls back crashed phases correctly", async () => {
 	let st = await stateMod.loadState(rd1);
 	st.phase = "implementing";
 	st.workerCycles = 1;
-	st.activeStep = { stepId: "worker-c1", roleName: "worker", model: "m", stepDir: join(rd1, "workers/cycle-1"), startedAt: new Date().toISOString(), timeoutMinutes: 45, deadlineAt: new Date().toISOString() };
+	st.activeStep = {
+		stepId: "worker-c1",
+		roleName: "worker",
+		model: "m",
+		stepDir: join(rd1, "workers/cycle-1"),
+		startedAt: new Date().toISOString(),
+		timeoutMinutes: 45,
+		deadlineAt: new Date().toISOString(),
+	};
 	await stateMod.saveState(rd1, st);
 	let result = await orch.recoverRunOnDisk({ config: config1, runDir: rd1 });
 	assert.equal(result.ok, true);
@@ -261,7 +297,7 @@ test("abort mid-step: post-step writes preserve aborted phase", async () => {
 	const cwd = makeTempDir("wf-proj-");
 	const config = await testConfig();
 	const { runDir } = await stateMod.createRun(cwd, config, "t", "race-1");
-	let st = await stateMod.loadState(runDir);
+	const st = await stateMod.loadState(runDir);
 	st.phase = "implementing";
 	await stateMod.saveState(runDir, st);
 
@@ -307,7 +343,10 @@ test("collectWorkspaceDiff: real git repo with tracked edits and untracked files
 	const { collectWorkspaceDiff } = await loadTs("lib/workflow.ts");
 	const diff = collectWorkspaceDiff(cwd);
 	assert.equal(diff.isGit, true);
-	assert.ok(diff.diffText.includes("tracked.txt"), "diff must contain the tracked file (git diff -unormal exited 129 before the fix)");
+	assert.ok(
+		diff.diffText.includes("tracked.txt"),
+		"diff must contain the tracked file (git diff -unormal exited 129 before the fix)",
+	);
 	assert.ok(diff.diffText.includes("+b"), "diff must contain the added line");
 	assert.ok(diff.filesChanged.includes("tracked.txt"));
 	assert.ok(diff.filesChanged.includes("untracked file.txt"), "untracked files must be listed");
@@ -335,9 +374,15 @@ test("collectWorkspaceDiff(baseRef) captures worker commits plus uncommitted edi
 	const { collectWorkspaceDiff } = await loadTs("lib/workflow.ts");
 	const diff = collectWorkspaceDiff(cwd, undefined, baseCommit);
 	assert.equal(diff.isGit, true);
-	assert.ok(diff.filesChanged.includes("committed.txt"), "a committed file must appear via `git diff --name-only <baseRef>`");
+	assert.ok(
+		diff.filesChanged.includes("committed.txt"),
+		"a committed file must appear via `git diff --name-only <baseRef>`",
+	);
 	assert.ok(diff.filesChanged.includes("uncommitted.txt"), "an uncommitted file must appear via git status");
-	assert.ok(diff.diffText.includes("committed.txt") && diff.diffText.includes("uncommitted.txt"), "diffText must cover both");
+	assert.ok(
+		diff.diffText.includes("committed.txt") && diff.diffText.includes("uncommitted.txt"),
+		"diffText must cover both",
+	);
 
 	// Default baseRef="HEAD" still sees only the uncommitted file.
 	const headDiff = collectWorkspaceDiff(cwd);
@@ -345,7 +390,13 @@ test("collectWorkspaceDiff(baseRef) captures worker commits plus uncommitted edi
 
 	// The non-git contract keeps its EXACT 5-key shape.
 	const plain = makeTempDir("wf-plain-");
-	assert.deepEqual(collectWorkspaceDiff(plain), { isGit: false, statusText: "", filesChanged: [], diffText: "", truncated: false });
+	assert.deepEqual(collectWorkspaceDiff(plain), {
+		isGit: false,
+		statusText: "",
+		filesChanged: [],
+		diffText: "",
+		truncated: false,
+	});
 	cleanupDir(cwd);
 	cleanupDir(plain);
 });
@@ -354,10 +405,7 @@ test("sendToPane: text+Enter uses two separate send-keys invocations", async () 
 	const dir = makeTempDir("wf-fakex-");
 	const logPath = join(dir, "tmux.log");
 	const fakeTmux = join(dir, "fake-tmux.sh");
-	await writeFile(
-		fakeTmux,
-		`#!/bin/bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(logPath)}\nexit 0\n`,
-	);
+	await writeFile(fakeTmux, `#!/bin/bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(logPath)}\nexit 0\n`);
 	const { chmodSync } = await import("node:fs");
 	chmodSync(fakeTmux, 0o755);
 
@@ -367,12 +415,22 @@ test("sendToPane: text+Enter uses two separate send-keys invocations", async () 
 	assert.equal(result.ok, true);
 
 	const { readFileSync } = await import("node:fs");
-	const calls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
+	const calls = readFileSync(logPath, "utf8")
+		.split("\n")
+		.filter((l) => l.trim());
 	assert.equal(calls.length, 2, `expected exactly 2 tmux invocations, got: ${JSON.stringify(calls)}`);
 	// Phase 0: EVERY invocation targets the dedicated choregos socket (-L first).
 	assert.ok(calls[0].startsWith("-L choregos "), `every tmux call must pass -L choregos: ${JSON.stringify(calls)}`);
-	assert.equal(calls[0], "-L choregos send-keys -t wf-run-x:@1 -l -- hello world", "literal text must be sent first with -l");
-	assert.equal(calls[1], "-L choregos send-keys -t wf-run-x:@1 Enter", "Enter must be a SEPARATE invocation (never appended to -l)");
+	assert.equal(
+		calls[0],
+		"-L choregos send-keys -t wf-run-x:@1 -l -- hello world",
+		"literal text must be sent first with -l",
+	);
+	assert.equal(
+		calls[1],
+		"-L choregos send-keys -t wf-run-x:@1 Enter",
+		"Enter must be a SEPARATE invocation (never appended to -l)",
+	);
 	cleanupDir(dir);
 });
 
@@ -397,10 +455,7 @@ test("openInTerminal: exact-session attach command and select-window for session
 	const dir = makeTempDir("wf-open-");
 	const logPath = join(dir, "tmux.log");
 	const fakeTmux = join(dir, "fake-tmux.sh");
-	await writeFile(
-		fakeTmux,
-		`#!/bin/bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(logPath)}\nexit 0\n`,
-	);
+	await writeFile(fakeTmux, `#!/bin/bash\nprintf '%s\\n' "$*" >> ${JSON.stringify(logPath)}\nexit 0\n`);
 	const { chmodSync } = await import("node:fs");
 	chmodSync(fakeTmux, 0o755);
 	const { readFileSync } = await import("node:fs");
@@ -419,27 +474,46 @@ test("openInTerminal: exact-session attach command and select-window for session
 	// Session-only open.
 	const r1 = openInTerminal(config, { session: "wf-run-x", hooks });
 	assert.equal(r1.ok, true);
-	assert.match(r1.attachCommand ?? "", /^exec .* attach-session -t '=wf-run-x'$/, `attach command must use exact session matching: ${r1.attachCommand}`);
-	assert.ok(!/wf-run-x[.:][@A-Za-z0-9]/.test(r1.attachCommand), `attach command must never use the invalid session.window form: ${r1.attachCommand}`);
-	assert.ok(captured[0].args.includes(r1.attachCommand), "osascript must receive the attach command via argv (no interpolation)");
+	assert.match(
+		r1.attachCommand ?? "",
+		/^exec .* attach-session -t '=wf-run-x'$/,
+		`attach command must use exact session matching: ${r1.attachCommand}`,
+	);
+	assert.ok(
+		!/wf-run-x[.:][@A-Za-z0-9]/.test(r1.attachCommand),
+		`attach command must never use the invalid session.window form: ${r1.attachCommand}`,
+	);
+	assert.ok(
+		captured[0].args.includes(r1.attachCommand),
+		"osascript must receive the attach command via argv (no interpolation)",
+	);
 
 	// Session + window: select-window runs first, attach still targets the session only.
 	const r2 = openInTerminal(config, { session: "wf-run-x", window: "@1", hooks });
 	assert.equal(r2.ok, true);
 	assert.match(r2.attachCommand ?? "", /attach-session -t '=wf-run-x'$/);
-	const tmuxCalls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
+	const tmuxCalls = readFileSync(logPath, "utf8")
+		.split("\n")
+		.filter((l) => l.trim());
 	assert.ok(
 		tmuxCalls.some((c) => c === `-L choregos select-window -t wf-run-x:@1`),
 		`select-window must run (on the dedicated socket) for session+window opens: ${JSON.stringify(tmuxCalls)}`,
 	);
-	assert.ok(tmuxCalls.every((c) => c.startsWith("-L choregos ")), `every tmux call must use -L choregos: ${JSON.stringify(tmuxCalls)}`);
+	assert.ok(
+		tmuxCalls.every((c) => c.startsWith("-L choregos ")),
+		`every tmux call must use -L choregos: ${JSON.stringify(tmuxCalls)}`,
+	);
 	assert.ok(!tmuxCalls.some((c) => c.includes("wf-run-x.@1")), "never build session.window targets");
 	cleanupDir(dir);
 });
 
 test("state module re-exports expandHome (regression: undefined re-export)", async () => {
 	const stateMod = await loadTs("lib/state.ts");
-	assert.equal(typeof stateMod.expandHome, "function", "state.expandHome must be defined (re-export from state-core.mjs)");
+	assert.equal(
+		typeof stateMod.expandHome,
+		"function",
+		"state.expandHome must be defined (re-export from state-core.mjs)",
+	);
 	const { homedir } = await import("node:os");
 	assert.equal(stateMod.expandHome("~"), homedir());
 	assert.equal(stateMod.expandHome("~/foo/bar"), join(homedir(), "foo/bar"));
@@ -491,7 +565,11 @@ test("second inline workflow_start creates a fresh run instead of hijacking the 
 	// resolveStartRunId decision matrix (the exact index.ts fix).
 	assert.equal(wf.resolveStartRunId(undefined, run1, false), undefined, "launcher must NOT fall back to the bound run");
 	assert.equal(wf.resolveStartRunId({ run_id: "explicit" }, run1, false), "explicit");
-	assert.equal(wf.resolveStartRunId(undefined, run1, true), run1, "detached orchestrator attaches via the session binding");
+	assert.equal(
+		wf.resolveStartRunId(undefined, run1, true),
+		run1,
+		"detached orchestrator attaches via the session binding",
+	);
 	assert.equal(wf.resolveStartRunId({ run_id: "explicit" }, run1, true), "explicit");
 
 	cleanupDir(projectDir);
@@ -505,7 +583,10 @@ test("validateConfig forces roles.orchestrator.kind to pi (agy cannot drive the 
 	const warnings = [];
 	validateConfig(config, warnings);
 	assert.equal(config.roles.orchestrator.kind, "pi");
-	assert.ok(warnings.some((w) => /orchestrator/.test(w)), `warning expected: ${JSON.stringify(warnings)}`);
+	assert.ok(
+		warnings.some((w) => /orchestrator/.test(w)),
+		`warning expected: ${JSON.stringify(warnings)}`,
+	);
 });
 
 // ---------------------------------------------------------------------------
@@ -516,7 +597,7 @@ test("SAFE_GIT_FLAGS contains all four required safe overrides", async () => {
 	const wf = await loadTs("lib/workflow.ts");
 	const flags = wf.SAFE_GIT_FLAGS;
 	assert.ok(Array.isArray(flags));
-	for (const [key, value] of [
+	for (const [key] of [
 		["core.fsmonitor=false", null],
 		["core.hooksPath=/dev/null", null],
 		["core.pager=cat", null],
@@ -592,7 +673,9 @@ test("collectWorkspaceDiff: unborn HEAD repo is hardened; non-git dirs fall back
 // ---------------------------------------------------------------------------
 
 test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot override them", async () => {
-	const { GLOBAL_ONLY_KEYS, loadConfig, defaultConfig, mergeConfig, validateConfig } = await import("../lib/config-core.mjs");
+	const { GLOBAL_ONLY_KEYS, loadConfig, defaultConfig, mergeConfig, validateConfig } = await import(
+		"../lib/config-core.mjs"
+	);
 	for (const key of ["agyBin", "piBin", "tmuxBin", "sandbox", "workspace"]) {
 		assert.ok(GLOBAL_ONLY_KEYS.includes(key), `GLOBAL_ONLY_KEYS must include ${key}`);
 	}
@@ -608,7 +691,10 @@ test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot overr
 		autoFinalize: true,
 		cleanupOnAbort: "never",
 	});
-	const merged = mergeConfig(baseDefaults, { sandbox: { enabled: true }, workspace: { mode: "inplace", remote: "upstream" } });
+	const merged = mergeConfig(baseDefaults, {
+		sandbox: { enabled: true },
+		workspace: { mode: "inplace", remote: "upstream" },
+	});
 	assert.deepEqual(merged.sandbox, { enabled: true });
 	assert.equal(merged.workspace.mode, "inplace");
 	assert.equal(merged.workspace.remote, "upstream", "patched workspace.remote overrides the default");
@@ -622,7 +708,10 @@ test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot overr
 		const warnings = [];
 		validateConfig(config, warnings);
 		assert.equal(config.tmux.socket, "choregos", `tmux.socket ${JSON.stringify(bad)} must revert to choregos`);
-		assert.ok(warnings.some((w) => /tmux\.socket/.test(w)), `warning expected for ${JSON.stringify(bad)}: ${JSON.stringify(warnings)}`);
+		assert.ok(
+			warnings.some((w) => /tmux\.socket/.test(w)),
+			`warning expected for ${JSON.stringify(bad)}: ${JSON.stringify(warnings)}`,
+		);
 	}
 	assert.equal(defaultConfig().tmux.socket, "choregos");
 
@@ -653,7 +742,10 @@ test("GLOBAL_ONLY_KEYS covers sandbox/workspace and project configs cannot overr
 	assert.equal(trusted.config.tmux.socket, "choregos", "project tmux.socket override must be ignored");
 	assert.equal(trusted.config.limits.maxAuditCycles, 9);
 	const joined = trusted.warnings.join("; ");
-	assert.ok(/global-only override/i.test(joined) && /sandbox/.test(joined) && /workspace/.test(joined), `warnings must name sandbox/workspace: ${joined}`);
+	assert.ok(
+		/global-only override/i.test(joined) && /sandbox/.test(joined) && /workspace/.test(joined),
+		`warnings must name sandbox/workspace: ${joined}`,
+	);
 	assert.ok(/tmux\.socket/.test(joined), `warnings must name tmux.socket: ${joined}`);
 	cleanupDir(cwd);
 });
@@ -689,7 +781,11 @@ test("validateConfig repairs every invalid workspace field with warnings", async
 		config.workspace[key] = bad;
 		const warnings = [];
 		validateConfig(config, warnings);
-		assert.equal(config.workspace[key], expected, `workspace.${key}=${JSON.stringify(bad)} must revert to ${JSON.stringify(expected)}`);
+		assert.equal(
+			config.workspace[key],
+			expected,
+			`workspace.${key}=${JSON.stringify(bad)} must revert to ${JSON.stringify(expected)}`,
+		);
 		assert.ok(
 			warnings.some((w) => w.includes(`workspace.${key}`)),
 			`warning must name workspace.${key} for ${JSON.stringify(bad)}: ${JSON.stringify(warnings)}`,
@@ -710,7 +806,11 @@ test("validateConfig repairs every invalid workspace field with warnings", async
 	const okWarnings = [];
 	validateConfig(good, okWarnings);
 	assert.deepEqual(good.workspace, good.workspace);
-	assert.equal(okWarnings.filter((w) => /workspace\./.test(w)).length, 0, `valid workspace values must not warn: ${JSON.stringify(okWarnings)}`);
+	assert.equal(
+		okWarnings.filter((w) => /workspace\./.test(w)).length,
+		0,
+		`valid workspace values must not warn: ${JSON.stringify(okWarnings)}`,
+	);
 	assert.equal(good.workspace.defaultBranch, "release/1.0");
 
 	// An invalid defaultBranch is DELETED (auto-detect) with a warning.
@@ -728,12 +828,21 @@ test("loadConfig strips hostile project workspace overrides even for trusted pro
 	await mkdir(join(cwd, ".pi"), { recursive: true });
 	await writeFile(
 		join(cwd, ".pi", "workflow.json"),
-		JSON.stringify({ workspace: { mode: "inplace", worktreesDir: "../evil", remote: "-evil", cleanupOnAbort: "force" } }),
+		JSON.stringify({
+			workspace: { mode: "inplace", worktreesDir: "../evil", remote: "-evil", cleanupOnAbort: "force" },
+		}),
 		"utf8",
 	);
 	const { config, warnings } = await loadConfig(cwd, true);
-	assert.deepEqual(config.workspace, defaultConfig().workspace, "trusted project workspace overrides must be ignored entirely");
-	assert.ok(warnings.some((w) => /workspace/.test(w)), `warnings must name workspace: ${JSON.stringify(warnings)}`);
+	assert.deepEqual(
+		config.workspace,
+		defaultConfig().workspace,
+		"trusted project workspace overrides must be ignored entirely",
+	);
+	assert.ok(
+		warnings.some((w) => /workspace/.test(w)),
+		`warnings must name workspace: ${JSON.stringify(warnings)}`,
+	);
 	cleanupDir(cwd);
 });
 
@@ -795,19 +904,39 @@ test("formatAttachCommand: pure matrix, edge cases, custom/invalid sockets, alia
 	assert.equal(tmux.formatAttachCommand(""), "");
 	assert.equal(tmux.formatAttachCommand(null), "");
 	assert.equal(tmux.formatAttachCommand(undefined), "");
-	assert.equal(tmux.formatAttachCommand("cg-run:"), "tmux -L choregos attach -t '=cg-run'", "trailing colon falls through to session-only");
+	assert.equal(
+		tmux.formatAttachCommand("cg-run:"),
+		"tmux -L choregos attach -t '=cg-run'",
+		"trailing colon falls through to session-only",
+	);
 	assert.equal(tmux.formatAttachCommand(":@1"), "", "empty session must return empty");
 	assert.equal(tmux.formatAttachCommand(":"), "");
 	// Socket resolution: strings, {socket} objects, configs, invalid fallbacks.
 	assert.equal(tmux.formatAttachCommand("orch-x", "custom-sock"), "tmux -L custom-sock attach -t '=orch-x'");
-	assert.equal(tmux.formatAttachCommand("orch-x", "../bad"), "tmux -L choregos attach -t '=orch-x'", "invalid socket string falls back to choregos");
-	assert.equal(tmux.formatAttachCommand("orch-x", { tmux: { socket: "custom-sock" } }), "tmux -L custom-sock attach -t '=orch-x'");
-	assert.equal(tmux.formatAttachCommand("orch-x", { tmux: { socket: "../bad" } }), "tmux -L choregos attach -t '=orch-x'");
-	assert.equal(tmux.formatAttachCommand("orch-x", { socket: "direct-sock" }), "tmux -L direct-sock attach -t '=orch-x'");
+	assert.equal(
+		tmux.formatAttachCommand("orch-x", "../bad"),
+		"tmux -L choregos attach -t '=orch-x'",
+		"invalid socket string falls back to choregos",
+	);
+	assert.equal(
+		tmux.formatAttachCommand("orch-x", { tmux: { socket: "custom-sock" } }),
+		"tmux -L custom-sock attach -t '=orch-x'",
+	);
+	assert.equal(
+		tmux.formatAttachCommand("orch-x", { tmux: { socket: "../bad" } }),
+		"tmux -L choregos attach -t '=orch-x'",
+	);
+	assert.equal(
+		tmux.formatAttachCommand("orch-x", { socket: "direct-sock" }),
+		"tmux -L direct-sock attach -t '=orch-x'",
+	);
 	// Backward-compatible alias parity.
 	for (const target of ["orch-1", "=eq", "cg-1:@2", "cg-run:", "", null]) {
 		assert.equal(tmux.formatTmuxAttach({}, target), tmux.formatAttachCommand(target, {}));
-		assert.equal(tmux.formatTmuxAttach({ tmux: { socket: "s-sock" } }, target), tmux.formatAttachCommand(target, { tmux: { socket: "s-sock" } }));
+		assert.equal(
+			tmux.formatTmuxAttach({ tmux: { socket: "s-sock" } }, target),
+			tmux.formatAttachCommand(target, { tmux: { socket: "s-sock" } }),
+		);
 	}
 });
 
@@ -817,7 +946,11 @@ test("formatAttachCommand: real /bin/zsh and /bin/bash execution against an argv
 	const tmux = await import("../lib/tmux.mjs");
 	const { logPath, binDir } = makeArgvShim(dir);
 	// Injection canary: must NEVER be created by any vector.
-	try { rmSync("/tmp/should-not-exist", { force: true }); } catch { /* ignore */ }
+	try {
+		rmSync("/tmp/should-not-exist", { force: true });
+	} catch {
+		/* ignore */
+	}
 
 	const vectors = [
 		{ target: "orch-20270101-162533-08ea", argv: [["-L", "choregos", "attach", "-t", "=orch-20270101-162533-08ea"]] },
@@ -838,8 +971,15 @@ test("formatAttachCommand: real /bin/zsh and /bin/bash execution against an argv
 		},
 		{ target: "my session's $HOME *?[]", argv: [["-L", "choregos", "attach", "-t", "=my session's $HOME *?[]"]] },
 		{ target: "-leading-dash", argv: [["-L", "choregos", "attach", "-t", "=-leading-dash"]] },
-		{ target: "$(touch /tmp/should-not-exist)", argv: [["-L", "choregos", "attach", "-t", "=$(touch /tmp/should-not-exist)"]] },
-		{ target: "orch-custom", config: { tmux: { socket: "custom-sock" } }, argv: [["-L", "custom-sock", "attach", "-t", "=orch-custom"]] },
+		{
+			target: "$(touch /tmp/should-not-exist)",
+			argv: [["-L", "choregos", "attach", "-t", "=$(touch /tmp/should-not-exist)"]],
+		},
+		{
+			target: "orch-custom",
+			config: { tmux: { socket: "custom-sock" } },
+			argv: [["-L", "custom-sock", "attach", "-t", "=orch-custom"]],
+		},
 	];
 
 	for (const shell of ["/bin/zsh", "/bin/bash"]) {
@@ -922,7 +1062,7 @@ test("openInTerminal: osascript failure falls back to a self-cleaning .command l
 	let fallbackFile = null;
 	const hooks = {
 		runAppleScript: () => ({ status: 1, stdout: "", stderr: "Automation error -1743" }),
-		openApp: (app, file) => {
+		openApp: (_app, file) => {
 			fallbackFile = file;
 			return { status: 0 };
 		},
@@ -968,7 +1108,11 @@ test("openInTerminal: iTerm2 gets an explicit /bin/bash -c wrapper (spaces in tm
 	assert.equal(r.app, "iTerm");
 	const itermCmd = captured[0]?.args?.[0] ?? "";
 	// The wrapper must be exactly `/bin/bash -c '<shell-quoted attach command>'`.
-	assert.equal(itermCmd, `/bin/bash -c ${shQuote(r.attachCommand)}`, `iTerm2 must receive an explicit shell wrapper: ${itermCmd}`);
+	assert.equal(
+		itermCmd,
+		`/bin/bash -c ${shQuote(r.attachCommand)}`,
+		`iTerm2 must receive an explicit shell wrapper: ${itermCmd}`,
+	);
 	assert.ok(r.attachCommand.startsWith("exec env -u TMUX "), "iTerm attach command must unset nested TMUX");
 	assert.match(r.attachCommand, /-L 'choregos' attach-session/, "iTerm wrapper must use the dedicated socket");
 	assert.ok(
@@ -1011,7 +1155,11 @@ test("openInTerminal: missing session, stopped server, and failed select-window 
 	assert.equal(r1.attachCommand, "tmux -L choregos attach -t '=wf-missing'");
 
 	// Stopped tmux server.
-	const r2 = openInTerminal(config, { session: "wf-run-x", hooks, inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] } });
+	const r2 = openInTerminal(config, {
+		session: "wf-run-x",
+		hooks,
+		inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] },
+	});
 	assert.equal(r2.ok, false);
 	assert.equal(r2.status, 404);
 	assert.match(r2.error ?? "", /server is not running/);
@@ -1022,7 +1170,11 @@ test("openInTerminal: missing session, stopped server, and failed select-window 
 	const r3 = openInTerminal(config, { session: "wf-run-x", window: "@9", hooks });
 	assert.equal(r3.ok, false);
 	assert.equal(r3.status, 404);
-	assert.equal(r3.attachCommand, "tmux -L choregos attach -t '=wf-run-x'", "select-window failures fall back to the session-only command");
+	assert.equal(
+		r3.attachCommand,
+		"tmux -L choregos attach -t '=wf-run-x'",
+		"select-window failures fall back to the session-only command",
+	);
 	assert.equal(hookCalls, 0, "no terminal hook may run for a 404 target");
 });
 
@@ -1030,7 +1182,10 @@ test("openInTerminal: non-macOS returns 501 with a dedicated-socket attachComman
 	const dir = makeTempDir("wf-o501-");
 	t.after(() => cleanupDir(dir));
 	const { openInTerminal } = await import("../lib/tmux.mjs");
-	const r = openInTerminal({ tmuxBin: "/usr/bin/env" }, { session: "wf-run-x", inventory: LIVE_INVENTORY, platform: "linux" });
+	const r = openInTerminal(
+		{ tmuxBin: "/usr/bin/env" },
+		{ session: "wf-run-x", inventory: LIVE_INVENTORY, platform: "linux" },
+	);
 	assert.equal(r.ok, false);
 	assert.equal(r.status, 501);
 	assert.match(r.error ?? "", /macOS/);
@@ -1086,12 +1241,312 @@ test("openInTerminal: null-safe hook results (missing stderr/stdout/error) never
 	assert.equal(r2.detail, "opened");
 
 	// Ghostty failure with a bare openApp result reports the status cleanly.
-	const r3 = openInTerminal({ tmuxBin: fakeTmux, viewer: { terminal: "ghostty" } }, {
-		session: "wf-run-x",
-		hooks: { openApp: () => ({ status: 7 }) },
-		inventory: LIVE_INVENTORY,
-	});
+	const r3 = openInTerminal(
+		{ tmuxBin: fakeTmux, viewer: { terminal: "ghostty" } },
+		{
+			session: "wf-run-x",
+			hooks: { openApp: () => ({ status: 7 }) },
+			inventory: LIVE_INVENTORY,
+		},
+	);
 	assert.equal(r3.ok, false);
 	assert.equal(r3.status, 500);
 	assert.match(r3.error ?? "", /Ghostty/);
+});
+
+// ---------------------------------------------------------------------------
+// UTF-8 locale hardening (tmux child env), jiti resolution fallback chain,
+// generic prompt-contract checks, and the repo CI-workflow contract.
+// ---------------------------------------------------------------------------
+
+test("ensureUtf8Locale: C/POSIX locales are upgraded, UTF-8 locales preserved (no input mutation)", async () => {
+	const tmux = await import("../lib/tmux.mjs");
+	assert.equal(tmux.DEFAULT_UTF8_LOCALE, "C.UTF-8");
+
+	// Empty env -> LANG forced to C.UTF-8.
+	assert.equal(tmux.ensureUtf8Locale({}).LANG, "C.UTF-8");
+
+	// Explicit C locale -> both LANG and LC_ALL upgraded.
+	const cLocale = tmux.ensureUtf8Locale({ LANG: "C", LC_ALL: "C" });
+	assert.equal(cLocale.LANG, "C.UTF-8");
+	assert.equal(cLocale.LC_ALL, "C.UTF-8");
+
+	// An already-UTF-8 locale is preserved untouched.
+	const utf8 = tmux.ensureUtf8Locale({ LANG: "en_US.UTF-8" });
+	assert.equal(utf8.LANG, "en_US.UTF-8");
+	assert.equal("LC_ALL" in utf8, false);
+
+	// LC_CTYPE wins over LANG for the "already in effect" decision.
+	assert.equal(tmux.ensureUtf8Locale({ LANG: "C", LC_CTYPE: "en_US.UTF-8" }).LANG, "C");
+
+	// POSIX is upgraded like C.
+	assert.equal(tmux.ensureUtf8Locale({ LC_ALL: "POSIX" }).LC_ALL, "C.UTF-8");
+
+	// Never mutates the input object.
+	const original = { LANG: "C" };
+	tmux.ensureUtf8Locale(original);
+	assert.deepEqual(original, { LANG: "C" }, "ensureUtf8Locale must not mutate its input");
+});
+
+test("cleanTmuxEnv strips tmux client vars AND forces a UTF-8 locale", async () => {
+	const { cleanTmuxEnv } = await import("../lib/tmux.mjs");
+	const env = cleanTmuxEnv({ TMUX: "/tmp/x,1,0", TMUX_PANE: "%1", LANG: "C", LC_ALL: "C", KEEP: "yes" });
+	assert.equal(env.TMUX, undefined, "TMUX must be stripped");
+	assert.equal(env.TMUX_PANE, undefined, "TMUX_PANE must be stripped");
+	assert.equal(env.KEEP, "yes");
+	// Locale hardening happens in the CHILD ENV only: tmux argv is never touched.
+	assert.equal(env.LANG, "C.UTF-8");
+	assert.equal(env.LC_ALL, "C.UTF-8");
+});
+
+test("listTmuxInventory parses tab-separated fields under LANG=C LC_ALL=C", async (t) => {
+	const { isolatedTmuxEnv, ISOLATED_TMUX_SOCKET } = await import("./helpers.mjs");
+	const tmuxEnv = isolatedTmuxEnv();
+	t.after(() => tmuxEnv.killServer());
+
+	// Prove the C locale would otherwise break -F parsing on this platform.
+	const raw = tmuxEnv.tmux(["new-session", "-d", "-s", "cg-clocale", "sleep 60"]);
+	assert.equal(raw.status, 0, raw.stderr);
+	const tagged = tmuxEnv.tmux(["set-option", "-t", "cg-clocale", "@wf_role", "worker"]);
+	assert.equal(tagged.status, 0, tagged.stderr);
+
+	const { listTmuxInventory } = await import("../lib/tmux.mjs");
+	const savedLang = process.env.LANG;
+	const savedLcAll = process.env.LC_ALL;
+	const savedTmpdir = process.env.TMUX_TMPDIR;
+	t.after(() => {
+		if (savedLang === undefined) delete process.env.LANG;
+		else process.env.LANG = savedLang;
+		if (savedLcAll === undefined) delete process.env.LC_ALL;
+		else process.env.LC_ALL = savedLcAll;
+		if (savedTmpdir === undefined) delete process.env.TMUX_TMPDIR;
+		else process.env.TMUX_TMPDIR = savedTmpdir;
+	});
+	// The production runner targets the socket named by ISOLATED_TMUX_SOCKET via
+	// `tmux -L <socket>`, which resolves through TMUX_TMPDIR to the same socket
+	// this helper creates with an explicit `-S`.
+	process.env.LANG = "C";
+	process.env.LC_ALL = "C";
+	process.env.TMUX_TMPDIR = tmuxEnv.dir;
+
+	const inventory = listTmuxInventory({ tmux: { socket: ISOLATED_TMUX_SOCKET } });
+	assert.equal(inventory.available, true, "isolated tmux server must be reachable");
+	const session = inventory.sessions.find((s) => s.name === "cg-clocale");
+	assert.ok(session, `session must be listed under the C locale: ${JSON.stringify(inventory.sessions)}`);
+	assert.equal(session.wfRole, "worker", "@wf_* tags must survive the C locale (tab separators intact)");
+});
+
+test("resolveJitiPath: explicit JITI_PATH wins, pi release fallback, local node_modules fallback, descriptive error", async () => {
+	const { resolveJitiPath, makeTempDir } = await import("./helpers.mjs");
+	const { existsSync: fsExists, mkdirSync, writeFileSync } = await import("node:fs");
+	const base = makeTempDir("wf-jiti-");
+
+	// (1) Explicit override wins over everything else.
+	const explicitDir = join(base, "explicit");
+	mkdirSync(join(explicitDir, "lib"), { recursive: true });
+	const explicitFile = join(explicitDir, "lib", "jiti.mjs");
+	writeFileSync(explicitFile, "// fake jiti\n");
+	assert.equal(resolveJitiPath({ envPath: explicitFile, releasesDir: join(base, "absent-releases") }), explicitFile);
+
+	// (2) A pi release ships jiti -> newest release wins.
+	const releasesDir = join(base, "releases");
+	for (const version of ["1.0.0", "2.0.0"]) {
+		mkdirSync(join(releasesDir, version, "node_modules", "jiti", "lib"), { recursive: true });
+		writeFileSync(join(releasesDir, version, "node_modules", "jiti", "lib", "jiti.mjs"), `// ${version}\n`);
+	}
+	// `env` is overridden too so the ambient JITI_PATH (set by CI) cannot shadow
+	// the release lookup this case asserts.
+	const fromPi = resolveJitiPath({ envPath: undefined, env: {}, releasesDir });
+	assert.equal(fromPi, join(releasesDir, "2.0.0", "node_modules", "jiti", "lib", "jiti.mjs"));
+	assert.equal(fsExists(fromPi), true);
+
+	// (3) No pi releases -> local node_modules fallback.
+	const localRoot = join(base, "local-root");
+	mkdirSync(join(localRoot, "node_modules", "jiti", "lib"), { recursive: true });
+	const localFile = join(localRoot, "node_modules", "jiti", "lib", "jiti.mjs");
+	writeFileSync(localFile, "// local jiti\n");
+	assert.equal(
+		resolveJitiPath({
+			envPath: undefined,
+			env: {},
+			releasesDir: join(base, "absent-releases"),
+			candidateRoots: [localRoot],
+		}),
+		localFile,
+	);
+
+	// (4) Nothing anywhere -> descriptive error naming every checked location.
+	// `useRequireResolve: false` isolates the case: a real machine may legitimately
+	// have jiti in an ancestor node_modules (e.g. installed as a Pi dependency).
+	assert.throws(
+		() =>
+			resolveJitiPath({
+				envPath: undefined,
+				env: {},
+				releasesDir: join(base, "absent-releases"),
+				candidateRoots: [join(base, "empty")],
+				useRequireResolve: false,
+			}),
+		(err) => {
+			assert.match(err.message, /Could not locate jiti/);
+			assert.match(err.message, /JITI_PATH/);
+			assert.match(err.message, /node_modules\/jiti/);
+			return true;
+		},
+	);
+});
+
+test("resolveJitiPath: ancestor require.resolve walk finds jiti/package.json -> lib/jiti.mjs", async () => {
+	const { resolveJitiPath, makeTempDir } = await import("./helpers.mjs");
+	const { mkdirSync, writeFileSync } = await import("node:fs");
+	const base = makeTempDir("wf-jiti-req-");
+
+	// Simulate an ancestor install: node_modules/jiti sits ABOVE the candidate
+	// roots, reachable only through require.resolve("jiti/package.json").
+	const pkgRoot = join(base, "ancestor", "node_modules", "jiti");
+	mkdirSync(join(pkgRoot, "lib"), { recursive: true });
+	const pkgJson = join(pkgRoot, "package.json");
+	writeFileSync(pkgJson, '{ "name": "jiti" }\n');
+	const entry = join(pkgRoot, "lib", "jiti.mjs");
+	writeFileSync(entry, "// ancestor jiti\n");
+
+	const found = resolveJitiPath({
+		envPath: undefined,
+		env: {},
+		releasesDir: join(base, "absent-releases"),
+		candidateRoots: [join(base, "empty")],
+		resolvePkg: () => pkgJson,
+	});
+	assert.equal(found, entry);
+
+	// A resolved manifest without a sibling lib/jiti.mjs must not be reported.
+	mkdirSync(join(base, "pkg-only"), { recursive: true });
+	const pkgOnly = join(base, "pkg-only", "package.json");
+	writeFileSync(pkgOnly, '{ "name": "jiti" }\n');
+	assert.throws(
+		() =>
+			resolveJitiPath({
+				envPath: undefined,
+				env: {},
+				releasesDir: join(base, "absent-releases"),
+				candidateRoots: [join(base, "empty")],
+				resolvePkg: () => pkgOnly,
+			}),
+		/Could not locate jiti/,
+	);
+});
+
+test("worker/reviewer/auditor prompts enforce generic repo-local verification (no repo-specific coupling)", async () => {
+	const p = await loadTs("lib/prompts.ts");
+	const workerSystem = p.buildWorkerSystemPrompt(3);
+	const workerTask = p.buildWorkerPrompt({ task: "t", spec: "s", cycle: 1, maxReviews: 3, cwd: "/tmp/repo" });
+	const reviewerSystem = p.buildReviewerSystemPrompt();
+	const reviewerTask = p.buildReviewerPrompt({
+		task: "t",
+		spec: "s",
+		summary: "did things",
+		diffText: "diff",
+		filesChanged: [],
+		cwd: "/tmp/repo",
+		reviewRound: 1,
+		maxReviews: 3,
+	});
+	const auditorTask = p.buildAuditorPrompt({
+		task: "t",
+		spec: "s",
+		workerSummary: "",
+		reviewsText: "",
+		diffText: "diff",
+		filesChanged: [],
+		cwd: "/tmp/repo",
+		auditRound: 1,
+		maxAuditCycles: 3,
+		workerCycle: 1,
+	});
+
+	// Workers must DISCOVER and RUN the repository's configured checks + report them.
+	for (const prompt of [workerSystem, workerTask]) {
+		assert.match(prompt, /lint/i, "worker prompts must mention lint");
+		assert.match(prompt, /format/i, "worker prompts must mention format checks");
+		assert.match(prompt, /type-check|typecheck/i, "worker prompts must mention type checking");
+		assert.match(prompt, /configur|discover/i, "worker prompts must tell the worker to discover configured commands");
+		assert.match(
+			prompt,
+			/package\.json|Makefile|Justfile|pyproject\.toml|Cargo\.toml/i,
+			"worker prompts must name discovery sources",
+		);
+	}
+	assert.match(workerSystem, /request_review/, "worker system prompt must require request_review");
+
+	// Reviewers/auditors re-run read-only checks and reject on failure.
+	for (const prompt of [reviewerSystem, reviewerTask]) {
+		assert.match(prompt, /lint/i);
+		assert.match(prompt, /format/i);
+		assert.match(prompt, /type-check|typecheck/i);
+		assert.match(prompt, /read-only|non-mutating|check-only/i, "reviewer prompts must stay non-mutating");
+		assert.match(prompt, /REJECT/, "reviewer prompts must reject when a configured check fails");
+	}
+	assert.match(auditorTask, /lint/i);
+	assert.match(auditorTask, /read-only|without modifying/i);
+	assert.match(auditorTask, /REJECT/);
+
+	// HARD negative assertions: the extension must stay repo-agnostic.
+	const all = [workerSystem, workerTask, reviewerSystem, reviewerTask, auditorTask].join("\n");
+	assert.doesNotMatch(all, /biome/i, "extension prompts must never hardcode a specific linter");
+	assert.doesNotMatch(all, /npm run check|npm test/, "extension prompts must not hardcode repo-specific scripts");
+	assert.doesNotMatch(all, /sarguru\/choregos/, "extension prompts must not reference this repository");
+	assert.doesNotMatch(all, /github actions/i, "extension prompts must not reference repo CI policy");
+});
+
+test("CI workflow contract: main-only triggers, minimal permissions, pinned actions, no lint in CI", (t) => {
+	const repoRoot = resolve(EXT_DIR, "..", "..");
+	const ciPath = join(repoRoot, ".github", "workflows", "ci.yml");
+	// Standalone (unpacked package) installs have no repo root: skip gracefully.
+	if (!existsSync(ciPath)) {
+		t.skip(".github/workflows/ci.yml not present (standalone package install)");
+		return;
+	}
+	const text = readFileSync(ciPath, "utf8");
+
+	// Triggers: push on main + workflow_dispatch, never pull_request.
+	assert.match(text, /^on:/m, "workflow must declare triggers");
+	// No pull_request trigger anywhere in the workflow (comments included).
+	assert.doesNotMatch(text, /pull[_-]?request/i, "CI must not run on pull requests");
+	assert.match(text, /branches:\s*\[main\]/, "push trigger must target main only");
+	assert.match(text, /workflow_dispatch/, "manual dispatch trigger is expected");
+	// paths-ignore must never blanket-skip markdown (runtime docs are test-covered).
+	const pathsIgnore = text.slice(text.indexOf("paths-ignore:"));
+	assert.doesNotMatch(pathsIgnore.split(/\n\s*\w/)[0], /\*\*\.md/, "paths-ignore must not blanket-skip **.md");
+	assert.doesNotMatch(text, /orchestrator-prompt\.md|SKILL\.md/, "runtime docs must stay covered by CI");
+
+	// Security/hygiene.
+	assert.match(text, /^permissions:\s*\{\}/m, "top-level permissions must default to none");
+	assert.match(text, /contents:\s*read/, "job permissions must stay minimal");
+	assert.match(text, /cancel-in-progress:\s*true/, "concurrency must cancel superseded runs");
+	assert.match(text, /timeout-minutes:/, "job must have a timeout");
+
+	// Every action pinned to an immutable 40-char commit SHA (version comment allowed).
+	const uses = [...text.matchAll(/^\s*uses:\s*(\S+)/gm)].map((m) => m[1]);
+	assert.ok(uses.length >= 2, `expected checkout + setup-node, got: ${JSON.stringify(uses)}`);
+	for (const use of uses) {
+		const pinned = use.split("@").pop() ?? "";
+		assert.match(pinned, /^[0-9a-f]{40}$/, `action must be pinned to a 40-char SHA: ${use}`);
+	}
+
+	// No lint/format/typecheck in CI (enforced locally instead). Compare against the
+	// machine-readable parts only: prose comments may legitimately explain the policy.
+	const stepsText = text
+		.split("\n")
+		.filter((line) => !/^\s*#/.test(line))
+		.join("\n");
+	assert.doesNotMatch(stepsText, /biome/i, "CI steps must not install or run Biome");
+	assert.doesNotMatch(stepsText, /\btsc\b/i, "CI steps must not type-check");
+	assert.doesNotMatch(stepsText, /\b(npm run (check|lint|format)|eslint|prettier)\b/i, "CI steps must not lint");
+
+	// Test prerequisites.
+	assert.match(text, /tmux/, "CI must install tmux");
+	assert.match(text, /init\.defaultBranch/, "CI must pin the git default branch");
+	assert.match(text, /jiti/, "CI must provide jiti for TypeScript imports");
+	assert.match(text, /C\.UTF-8/, "CI must run tests under a UTF-8 locale");
+	assert.match(text, /node --test/, "CI must run the node:test suite");
 });

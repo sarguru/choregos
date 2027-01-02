@@ -4,16 +4,17 @@
  * - Server security on an ephemeral localhost bind (CSRF/Host/traversal/tmux scope)
  *   and on a simulated non-localhost (Tailscale) bind with mandatory token auth.
  */
-import test from "node:test";
+
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { request as nodeRequest } from "node:http";
 import { connect as netConnect } from "node:net";
-import { existsSync, mkdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { createViewerServer } from "../web/server.mjs";
-import { discoverWorkflows } from "../web/discovery.mjs";
+import test from "node:test";
 import { defaultConfig } from "../lib/config-core.mjs";
+import { discoverWorkflows } from "../web/discovery.mjs";
+import { createViewerServer } from "../web/server.mjs";
 import { cleanupDir, httpRequest, makeTempDir } from "./helpers.mjs";
 
 function iso(msAgo) {
@@ -64,7 +65,15 @@ function makeStep(runDir, stepId, patch = {}) {
 }
 
 function pane(sessionName, windowId, paneDead) {
-	return { sessionName, windowId, paneId: `%${windowId.slice(1)}`, paneDead, panePid: 424242, panePath: "/tmp", windowActive: false };
+	return {
+		sessionName,
+		windowId,
+		paneId: `%${windowId.slice(1)}`,
+		paneDead,
+		panePid: 424242,
+		panePath: "/tmp",
+		windowActive: false,
+	};
 }
 
 test("discovery classifies stuck/needs_input/running/done and sorts by triage urgency", async (t) => {
@@ -228,7 +237,10 @@ test("discovery classifies stuck/needs_input/running/done and sorts by triage ur
 	assert.equal(byId["run-done"].lingeringTmux, true);
 
 	// Unlinked orphan tmux session surfaced.
-	assert.ok(snapshot.unlinkedSessions.some((s) => s.name === "orch-orphan-9"), "orphan session must be surfaced");
+	assert.ok(
+		snapshot.unlinkedSessions.some((s) => s.name === "orch-orphan-9"),
+		"orphan session must be surfaced",
+	);
 });
 
 test("inline-mode runs are never classified as stuck/dead-orchestrator", async (t) => {
@@ -302,11 +314,13 @@ test("server security on localhost bind: token, Origin, Host, traversal, tmux sc
 
 	// Mutation with token but foreign Origin -> 403.
 	assert.equal(
-		(await httpRequest(port, "/api/tmux/send", {
-			method: "POST",
-			headers: { "X-WF-Token": token, Origin: "http://evil.example.com" },
-			body: { target: "wf-run-x:@1", text: "hi" },
-		})).status,
+		(
+			await httpRequest(port, "/api/tmux/send", {
+				method: "POST",
+				headers: { "X-WF-Token": token, Origin: "http://evil.example.com" },
+				body: { target: "wf-run-x:@1", text: "hi" },
+			})
+		).status,
 		403,
 	);
 
@@ -315,7 +329,12 @@ test("server security on localhost bind: token, Origin, Host, traversal, tmux sc
 
 	// Artifact path traversal -> 403 (relative escape and absolute path).
 	assert.equal(
-		(await httpRequest(port, "/api/workflows/proj-1111aaaa/run-x/artifact?path=../../../../../../../../../../etc/passwd")).status,
+		(
+			await httpRequest(
+				port,
+				"/api/workflows/proj-1111aaaa/run-x/artifact?path=../../../../../../../../../../etc/passwd",
+			)
+		).status,
 		403,
 	);
 	assert.equal((await httpRequest(port, "/api/workflows/proj-1111aaaa/run-x/artifact?path=/etc/passwd")).status, 403);
@@ -327,24 +346,31 @@ test("server security on localhost bind: token, Origin, Host, traversal, tmux sc
 
 	// Non-workflow tmux session mutations -> 403 (send + kill).
 	assert.equal(
-		(await httpRequest(port, "/api/tmux/send", {
-			method: "POST",
-			headers: { "X-WF-Token": token },
-			body: { target: "personal-dev:0", text: "hi" },
-		})).status,
+		(
+			await httpRequest(port, "/api/tmux/send", {
+				method: "POST",
+				headers: { "X-WF-Token": token },
+				body: { target: "personal-dev:0", text: "hi" },
+			})
+		).status,
 		403,
 	);
 	assert.equal(
-		(await httpRequest(port, "/api/tmux/kill", {
-			method: "POST",
-			headers: { "X-WF-Token": token },
-			body: { targets: [{ session: "personal-dev" }] },
-		})).status,
+		(
+			await httpRequest(port, "/api/tmux/kill", {
+				method: "POST",
+				headers: { "X-WF-Token": token },
+				body: { targets: [{ session: "personal-dev" }] },
+			})
+		).status,
 		403,
 	);
 
 	// Malformed Host header (space) -> 400, and the server process stays alive.
-	const malformed = await rawRequest(port, "GET /api/workflows HTTP/1.1\r\nHost: evil example.com\r\nConnection: close\r\n\r\n");
+	const malformed = await rawRequest(
+		port,
+		"GET /api/workflows HTTP/1.1\r\nHost: evil example.com\r\nConnection: close\r\n\r\n",
+	);
 	assert.equal(malformed.status, 400);
 	assert.equal((await httpRequest(port, "/api/health")).status, 200, "server must survive a malformed Host header");
 
@@ -424,7 +450,10 @@ test("server security on non-localhost (Tailscale-simulated) bind: mandatory tok
 	assert.equal((await httpRequest(port, `/api/workflows?token=${encodeURIComponent(token)}`)).status, 401);
 
 	// Bearer / X-WF-Token / cookie all authenticate.
-	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+	assert.equal(
+		(await httpRequest(port, "/api/workflows", { headers: { Authorization: `Bearer ${token}` } })).status,
+		200,
+	);
 	assert.equal((await httpRequest(port, "/api/workflows", { headers: { "X-WF-Token": token } })).status, 200);
 	const cookieValue = cookie.split(";")[0];
 	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Cookie: cookieValue } })).status, 200);
@@ -465,7 +494,7 @@ test("web/ui.html module script passes node --check (no syntax errors)", async (
 	const { EXT_DIR } = await import("./helpers.mjs");
 	const html = readFileSync(join(EXT_DIR, "web/ui.html"), "utf8");
 	const m = html.match(/<script type="module">([\s\S]*?)<\/script>/);
-	assert.ok(m, "ui.html must contain a <script type=\"module\"> block");
+	assert.ok(m, 'ui.html must contain a <script type="module"> block');
 	const dir = makeTempDir("wf-uicheck-");
 	const file = join(dir, "ui-script.mjs");
 	writeFileSync(file, m[1]);
@@ -474,7 +503,7 @@ test("web/ui.html module script passes node --check (no syntax errors)", async (
 	// Intentionally removed worktrees must render "(removed)", never "(missing)".
 	const pill = m[1].match(/function workspacePill\([\s\S]*?\n}\/\* |function workspacePill\([\s\S]*?\n\}/);
 	assert.ok(pill, "ui.html must render a workspacePill");
-	const removedIdx = pill[0].indexOf('ws.removedAt');
+	const removedIdx = pill[0].indexOf("ws.removedAt");
 	const missingIdx = pill[0].indexOf("ws.exists === false");
 	assert.ok(removedIdx !== -1 && missingIdx !== -1, `workspacePill must handle both states: ${pill[0]}`);
 	assert.ok(removedIdx < missingIdx, "'(removed)' must be checked BEFORE '(missing)'");
@@ -508,7 +537,11 @@ test("tmux session tags are per-session: personal sessions never inherit @wf_rol
 	const personalLine = listing.split("\n").find((l) => l.startsWith("personal-dev\t"));
 	const wfLine = listing.split("\n").find((l) => l.startsWith("wf-run-x\t"));
 	assert.ok(personalLine, "personal session must exist");
-	assert.equal(personalLine.split("\t")[1] ?? "", "", "personal session must NOT inherit @wf_role (no server-option leak)");
+	assert.equal(
+		personalLine.split("\t")[1] ?? "",
+		"",
+		"personal session must NOT inherit @wf_role (no server-option leak)",
+	);
 	assert.equal(wfLine.split("\t")[1], "run", "workflow session must carry its per-session @wf_role tag");
 
 	// The viewer rejects mutations against the untagged personal session.
@@ -558,29 +591,35 @@ test("/api/tmux/kill stepPidPath containment: only step.pid/orch.pid inside runs
 
 	// step.pid outside runsRoot -> 403.
 	assert.equal(
-		(await httpRequest(info.port, "/api/tmux/kill", {
-			method: "POST",
-			headers: { "X-WF-Token": viewer.token },
-			body: { targets: [{ session: "cg-run-x", stepPidPath: outsidePidPath }] },
-		})).status,
+		(
+			await httpRequest(info.port, "/api/tmux/kill", {
+				method: "POST",
+				headers: { "X-WF-Token": viewer.token },
+				body: { targets: [{ session: "cg-run-x", stepPidPath: outsidePidPath }] },
+			})
+		).status,
 		403,
 	);
 	// Wrong basename inside runsRoot -> 403.
 	assert.equal(
-		(await httpRequest(info.port, "/api/tmux/kill", {
-			method: "POST",
-			headers: { "X-WF-Token": viewer.token },
-			body: { targets: [{ session: "cg-run-x", stepPidPath: wrongName }] },
-		})).status,
+		(
+			await httpRequest(info.port, "/api/tmux/kill", {
+				method: "POST",
+				headers: { "X-WF-Token": viewer.token },
+				body: { targets: [{ session: "cg-run-x", stepPidPath: wrongName }] },
+			})
+		).status,
 		403,
 	);
 	// Nonexistent path -> 403.
 	assert.equal(
-		(await httpRequest(info.port, "/api/tmux/kill", {
-			method: "POST",
-			headers: { "X-WF-Token": viewer.token },
-			body: { targets: [{ session: "cg-run-x", stepPidPath: join(runs, "proj-1111aaaa", "run-x", "missing.pid") }] },
-		})).status,
+		(
+			await httpRequest(info.port, "/api/tmux/kill", {
+				method: "POST",
+				headers: { "X-WF-Token": viewer.token },
+				body: { targets: [{ session: "cg-run-x", stepPidPath: join(runs, "proj-1111aaaa", "run-x", "missing.pid") }] },
+			})
+		).status,
 		403,
 	);
 	// Valid step.pid inside runsRoot -> accepted (200).
@@ -698,14 +737,25 @@ test("allowedHosts bare DNS entries accept Host/Origin with :port (Tailscale POS
 
 	// Bare Host without port also passes the HOST check (401 = auth required,
 	// not 403 = host rejected); with the token it succeeds.
-	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Host: "my-machine.tailnet-1234.ts.net" } })).status, 401);
 	assert.equal(
-		(await httpRequest(port, "/api/workflows", { headers: { Host: "my-machine.tailnet-1234.ts.net", "X-WF-Token": token } })).status,
+		(await httpRequest(port, "/api/workflows", { headers: { Host: "my-machine.tailnet-1234.ts.net" } })).status,
+		401,
+	);
+	assert.equal(
+		(
+			await httpRequest(port, "/api/workflows", {
+				headers: { Host: "my-machine.tailnet-1234.ts.net", "X-WF-Token": token },
+			})
+		).status,
 		200,
 	);
 
 	// Unrelated host with port is still rejected (no wildcard port acceptance).
-	assert.equal((await httpRequest(port, "/api/workflows", { headers: { Host: `evil.example.com:${port}`, "X-WF-Token": token } })).status, 403);
+	assert.equal(
+		(await httpRequest(port, "/api/workflows", { headers: { Host: `evil.example.com:${port}`, "X-WF-Token": token } }))
+			.status,
+		403,
+	);
 });
 
 test("custom authToken containing $' and </script> is safely embedded in the dashboard", async (t) => {
@@ -758,7 +808,7 @@ test("discovery scopes step pane lookup to the run's tmux session (recycled @N)"
 	t.after(() => cleanupDir(base));
 	const runs = join(base, "runs");
 	mkdirSync(runs, { recursive: true });
-	const runDir = makeRun(runs, "proj-3333cccc", "run-recycle", {
+	await makeRun(runs, "proj-3333cccc", "run-recycle", {
 		phase: "implementing",
 		tmuxSession: "wf-run-recycle",
 		activeStep: {
@@ -792,7 +842,10 @@ test("discovery scopes step pane lookup to the run's tmux session (recycled @N)"
 	// The personal session's pane must NOT be attributed to this run: the step
 	// pane is missing => stuck (not "running" with a foreign-session target).
 	assert.equal(run.health, "stuck", `reasons: ${run.reasons.join("; ")}`);
-	assert.ok(run.reasons.some((r) => /missing or dead/.test(r)), `reasons: ${run.reasons.join("; ")}`);
+	assert.ok(
+		run.reasons.some((r) => /missing or dead/.test(r)),
+		`reasons: ${run.reasons.join("; ")}`,
+	);
 	assert.notEqual(run.primaryTmuxTarget, "personal-dev:@1", "must never target a foreign personal session");
 });
 
@@ -849,7 +902,10 @@ test("Phase 0: localhost mutations require explicit header token; cookie bootstr
 	assert.equal(dashCookie.status, 200);
 	assert.ok(dashCookie.body.includes(token), "cookie-authenticated GET / must embed the token");
 	// Non-GET ?token= never bootstraps.
-	assert.equal((await httpRequest(port, `/?token=${encodeURIComponent(token)}`, { method: "POST", body: {} })).status, 403);
+	assert.equal(
+		(await httpRequest(port, `/?token=${encodeURIComponent(token)}`, { method: "POST", body: {} })).status,
+		403,
+	);
 	// Invalid token bootstrap -> 401.
 	assert.equal((await httpRequest(port, "/?token=zzzz")).status, 401);
 
@@ -966,7 +1022,10 @@ test("Phase 0: remoteMode cookie-only POST is rejected while authenticated GET s
 	assert.equal(ok.status, 200, ok.body);
 
 	// Unauthenticated POST -> 401 (remote auth check runs first).
-	assert.equal((await httpRequest(port, "/api/workflows/proj-4444dddd/run-remote/recover", { method: "POST", body: {} })).status, 401);
+	assert.equal(
+		(await httpRequest(port, "/api/workflows/proj-4444dddd/run-remote/recover", { method: "POST", body: {} })).status,
+		401,
+	);
 
 	// authenticatedUrl always carries the token (localhost AND remote).
 	assert.match(info.authenticatedUrl, /\?token=/);
@@ -980,13 +1039,19 @@ test("discoverWorkflows includes tmuxSocket: choregos in the snapshot", async (t
 
 	const config = defaultConfig();
 	config.workflow.runsDir = runs;
-	const snapshot = await discoverWorkflows({ config, inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] } });
+	const snapshot = await discoverWorkflows({
+		config,
+		inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] },
+	});
 	assert.equal(snapshot.tmuxSocket, "choregos");
 
 	const custom = defaultConfig();
 	custom.workflow.runsDir = runs;
 	custom.tmux.socket = "custom-sock";
-	const customSnapshot = await discoverWorkflows({ config: custom, inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] } });
+	const customSnapshot = await discoverWorkflows({
+		config: custom,
+		inventory: { available: false, sessions: [], windows: [], panes: [], clients: [] },
+	});
 	assert.equal(customSnapshot.tmuxSocket, "custom-sock");
 });
 
@@ -999,10 +1064,11 @@ function spawnGit(cwd, args) {
 	return spawnSync("git", args, { cwd, encoding: "utf8" });
 }
 
-/** Minimal real git repo with an initial commit (default branch main). */
+/** Minimal real git repo with an initial commit (branch `main`). */
 function makeGitRepoForViewer() {
 	const dir = realpathSync(makeTempDir("wf-web-git-"));
-	spawnGit(dir, ["init", "-q"]);
+	// `-b main`: assertions hardcode `main`, independent of init.defaultBranch.
+	spawnGit(dir, ["init", "-q", "-b", "main"]);
 	spawnGit(dir, ["config", "user.email", "t@t.t"]);
 	spawnGit(dir, ["config", "user.name", "test"]);
 	writeFileSync(join(dir, "README.md"), "# repo\n");
@@ -1024,6 +1090,10 @@ test("discoverWorkflows exposes run.workspace (branch/worktree/isolated/exists)"
 	t.after(() => cleanupDir(repo));
 	const config = defaultConfig();
 	config.workflow.runsDir = runs;
+	// Pin the configured default branch so the PR base is deterministic: with no
+	// init.defaultBranch on the host, auto-detection would otherwise legitimately
+	// pick `master` (or any other system default). The temp repo itself is always
+	// created with `-b main` by makeGitRepoForViewer().
 	const created = wt.ensureRunWorktree({ config, cwd: repo, state: { runId: "run-ws", task: "Workspace visibility" } });
 	assert.equal(created.ok, true, created.error);
 
@@ -1034,7 +1104,11 @@ test("discoverWorkflows exposes run.workspace (branch/worktree/isolated/exists)"
 	// Isolated run whose worktree is gone.
 	makeRun(runs, "proj-wsaaaa", "run-gone", {
 		phase: "aborted",
-		workspace: { ...created.workspace, worktreePath: join(base, "does-not-exist"), removedAt: new Date().toISOString() },
+		workspace: {
+			...created.workspace,
+			worktreePath: join(base, "does-not-exist"),
+			removedAt: new Date().toISOString(),
+		},
 	});
 
 	const snapshot = await discoverWorkflows({ config, inventory: EMPTY_INVENTORY });
@@ -1080,7 +1154,7 @@ test("POST /api/workflows/:projectKey/:runId/abort forwards removeWorktree; /art
 		return { runDir, state, workspace: created.workspace };
 	};
 
-	const keep = await mkRun("run-keep-wt");
+	await mkRun("run-keep-wt");
 	const force = await mkRun("run-force-wt");
 
 	// (1) Default abort keeps the worktree.
@@ -1114,7 +1188,10 @@ test("POST /api/workflows/:projectKey/:runId/abort forwards removeWorktree; /art
 		`/api/workflows/${encodeURIComponent(key)}/run-keep-wt/artifact?path=${encodeURIComponent("../../../.choregos/worktrees")}`,
 	);
 	assert.ok(esc.status === 403 || esc.status === 404, `artifact traversal must be rejected (got ${esc.status})`);
-	const ok = await httpRequest(info.port, `/api/workflows/${encodeURIComponent(key)}/run-keep-wt/artifact?path=task.md`);
+	const ok = await httpRequest(
+		info.port,
+		`/api/workflows/${encodeURIComponent(key)}/run-keep-wt/artifact?path=task.md`,
+	);
 	assert.equal(ok.status, 200);
 	assert.match(JSON.parse(ok.body).content, /hello artifact/);
 
@@ -1139,7 +1216,13 @@ test("choregos ls prints the worktree branch line for isolated runs", async () =
 		{
 			runId: "run-ls",
 			reasons: ["worker timed out"],
-			workspace: { isolated: true, branch: "choregos/run-ls-demo", worktreePath: "/repo/.choregos/worktrees/run-ls", exists: true, prBaseBranch: "main" },
+			workspace: {
+				isolated: true,
+				branch: "choregos/run-ls-demo",
+				worktreePath: "/repo/.choregos/worktrees/run-ls",
+				exists: true,
+				prBaseBranch: "main",
+			},
 			orchestrator: { tmuxSession: "orch-run-ls" },
 			orchestratorAlive: true,
 		},
@@ -1152,7 +1235,16 @@ test("choregos ls prints the worktree branch line for isolated runs", async () =
 
 	// A removed worktree wins over a bare "missing" marker.
 	const removedLines = cli.formatRunDetails(
-		{ runId: "run-ls2", workspace: { isolated: true, branch: "choregos/run-ls2-demo", worktreePath: "/repo/.choregos/worktrees/run-ls2", exists: false, removedAt: "2027-01-01T00:00:00.000Z" } },
+		{
+			runId: "run-ls2",
+			workspace: {
+				isolated: true,
+				branch: "choregos/run-ls2-demo",
+				worktreePath: "/repo/.choregos/worktrees/run-ls2",
+				exists: false,
+				removedAt: "2027-01-01T00:00:00.000Z",
+			},
+		},
 		config,
 	);
 	assert.match(removedLines.join("\n"), /\(removed 2027-01-01T00:00:00\.000Z\)/);
@@ -1160,13 +1252,24 @@ test("choregos ls prints the worktree branch line for isolated runs", async () =
 
 	// Missing worktree, not removed.
 	const missingLines = cli.formatRunDetails(
-		{ runId: "run-ls3", workspace: { isolated: true, branch: "choregos/run-ls3-demo", worktreePath: "/repo/.choregos/worktrees/run-ls3", exists: false } },
+		{
+			runId: "run-ls3",
+			workspace: {
+				isolated: true,
+				branch: "choregos/run-ls3-demo",
+				worktreePath: "/repo/.choregos/worktrees/run-ls3",
+				exists: false,
+			},
+		},
 		config,
 	);
 	assert.match(missingLines.join("\n"), /\(MISSING\)/);
 
 	// Non-isolated runs report the in-place reason instead.
-	const inplaceLines = cli.formatRunDetails({ runId: "run-ls4", workspace: { isolated: false, reason: "not_a_git_repo" } }, config);
+	const inplaceLines = cli.formatRunDetails(
+		{ runId: "run-ls4", workspace: { isolated: false, reason: "not_a_git_repo" } },
+		config,
+	);
 	assert.match(inplaceLines.join("\n"), /workspace: in-place \(not_a_git_repo\)/);
 });
 
@@ -1189,7 +1292,12 @@ test("formatLsOutput prints standalone single-quoted jump lines beside worktree 
 				reasons: [],
 				primaryTmuxTarget: "cg-r1:@5",
 				secondaryTmuxTarget: "orch-r1",
-				workspace: { isolated: true, branch: "choregos/r1", worktreePath: "/repo/.choregos/worktrees/r1", exists: true },
+				workspace: {
+					isolated: true,
+					branch: "choregos/r1",
+					worktreePath: "/repo/.choregos/worktrees/r1",
+					exists: true,
+				},
 				orchestrator: { tmuxSession: "orch-r1" },
 				orchestratorAlive: true,
 			},
@@ -1211,20 +1319,37 @@ test("formatLsOutput prints standalone single-quoted jump lines beside worktree 
 	// Worktree details preserved.
 	assert.match(text, /worktree: choregos\/r1 @ \/repo\/\.choregos\/worktrees\/r1/);
 	// Standalone primary jump line (no trailing annotations).
-	assert.ok(lines.includes("             jump: tmux -L choregos select-window -t '=cg-r1:@5' && tmux -L choregos attach -t '=cg-r1'"), `primary jump line missing: ${JSON.stringify(lines)}`);
+	assert.ok(
+		lines.includes(
+			"             jump: tmux -L choregos select-window -t '=cg-r1:@5' && tmux -L choregos attach -t '=cg-r1'",
+		),
+		`primary jump line missing: ${JSON.stringify(lines)}`,
+	);
 	// Standalone secondary jump line.
-	assert.ok(lines.includes("             jump (orch): tmux -L choregos attach -t '=orch-r1'"), `secondary jump line missing: ${JSON.stringify(lines)}`);
+	assert.ok(
+		lines.includes("             jump (orch): tmux -L choregos attach -t '=orch-r1'"),
+		`secondary jump line missing: ${JSON.stringify(lines)}`,
+	);
 	// Approval-waiting run's orchestrator jump.
-	assert.ok(lines.includes("             jump: tmux -L choregos attach -t '=orch-r2'"), `r2 jump line missing: ${JSON.stringify(lines)}`);
+	assert.ok(
+		lines.includes("             jump: tmux -L choregos attach -t '=orch-r2'"),
+		`r2 jump line missing: ${JSON.stringify(lines)}`,
+	);
 	// Unlinked session indented jump line with NO trailing [live]/(role=...) text.
-	assert.ok(lines.includes("    jump: tmux -L choregos attach -t '==weird-orphan'"), `unlinked jump line missing: ${JSON.stringify(lines)}`);
+	assert.ok(
+		lines.includes("    jump: tmux -L choregos attach -t '==weird-orphan'"),
+		`unlinked jump line missing: ${JSON.stringify(lines)}`,
+	);
 	for (const l of lines.filter((x) => x.includes("jump:"))) {
 		assert.ok(!/\[live\]|\(role=/.test(l), `jump lines must not carry trailing metadata: ${l}`);
 	}
 
 	// Custom socket from the snapshot is respected when no config is passed.
 	const custom = cli.formatLsOutput({ ...snapshot, tmuxSocket: "custom-sock" });
-	assert.ok(custom.join("\n").includes("tmux -L custom-sock attach -t '=orch-r2'"), `custom socket expected: ${JSON.stringify(custom)}`);
+	assert.ok(
+		custom.join("\n").includes("tmux -L custom-sock attach -t '=orch-r2'"),
+		`custom socket expected: ${JSON.stringify(custom)}`,
+	);
 
 	// Empty snapshot.
 	const empty = cli.formatLsOutput({ runsDir: "/tmp/fake-runs", runs: [], unlinkedSessions: [] });
@@ -1300,12 +1425,28 @@ test("discoverWorkflows enriches runs and unlinked sessions with attachCommand f
 test("web/ui.html attachCommandFor has byte-for-byte parity with lib/tmux.mjs formatAttachCommand", async () => {
 	const { loadUiHelpers } = await import("./helpers.mjs");
 	const { formatAttachCommand, shQuote } = await import("../lib/tmux.mjs");
-	const vectors = ["orch-1", "cg-1:@2", "=eq-start", "=eq-start:@2", "my session's $HOME *?[]", "-leading-dash", "$(touch /tmp/should-not-exist)", "cg-run:", "", null, ":@1"];
+	const vectors = [
+		"orch-1",
+		"cg-1:@2",
+		"=eq-start",
+		"=eq-start:@2",
+		"my session's $HOME *?[]",
+		"-leading-dash",
+		"$(touch /tmp/should-not-exist)",
+		"cg-run:",
+		"",
+		null,
+		":@1",
+	];
 
 	// Default socket.
 	const h = await loadUiHelpers({ isSecureContext: false, clipboard: "absent" });
 	for (const v of vectors) {
-		assert.equal(h.attachCommandFor(v), formatAttachCommand(v), `parity mismatch (default socket) for ${JSON.stringify(v)}`);
+		assert.equal(
+			h.attachCommandFor(v),
+			formatAttachCommand(v),
+			`parity mismatch (default socket) for ${JSON.stringify(v)}`,
+		);
 	}
 	assert.equal(h.shQuote("a'b"), shQuote("a'b"), "shQuote parity with lib/tmux.mjs");
 	assert.equal(h.shQuote("plain"), "'plain'");
@@ -1313,7 +1454,11 @@ test("web/ui.html attachCommandFor has byte-for-byte parity with lib/tmux.mjs fo
 	// Custom socket via state.snapshot.tmuxSocket.
 	const hc = await loadUiHelpers({ isSecureContext: false, clipboard: "absent", socket: "custom-sock" });
 	for (const v of vectors) {
-		assert.equal(hc.attachCommandFor(v), formatAttachCommand(v, "custom-sock"), `parity mismatch (custom socket) for ${JSON.stringify(v)}`);
+		assert.equal(
+			hc.attachCommandFor(v),
+			formatAttachCommand(v, "custom-sock"),
+			`parity mismatch (custom socket) for ${JSON.stringify(v)}`,
+		);
 	}
 	// Invalid socket override falls back to choregos.
 	assert.equal(hc.attachCommandFor("orch-x", "../bad"), "tmux -L choregos attach -t '=orch-x'");
@@ -1412,7 +1557,10 @@ test("web/ui.html source invariants: api() JSON errors, tmuxOpen verbs, parsePan
 	assert.ok(src.includes("removeWtChk"));
 	assert.ok(src.includes("r.workspace?.branch"), "worktree search fields preserved");
 	// copyText is used by Copy buttons everywhere.
-	assert.ok((src.match(/copyText\(attachCommandFor\(/g) ?? []).length >= 3, "Copy buttons must use copyText(attachCommandFor(...))");
+	assert.ok(
+		(src.match(/copyText\(attachCommandFor\(/g) ?? []).length >= 3,
+		"Copy buttons must use copyText(attachCommandFor(...))",
+	);
 });
 
 // ---------------------------------------------------------------------------
@@ -1448,15 +1596,24 @@ test("POST /api/tmux/open: auth, workflow scoping, 404 vs 403, =session normaliz
 		httpRequest(port, "/api/tmux/open", { method: "POST", headers: { "X-WF-Token": token, ...headers }, body });
 
 	// (1) Unauthenticated -> 403 (Phase 0 auth intact).
-	assert.equal((await httpRequest(port, "/api/tmux/open", { method: "POST", body: { session: "cg-live" } })).status, 403);
+	assert.equal(
+		(await httpRequest(port, "/api/tmux/open", { method: "POST", body: { session: "cg-live" } })).status,
+		403,
+	);
 
 	// (2) Personal (non-workflow) session -> 403.
 	assert.equal((await open({ session: "personal-dev" })).status, 403);
 
 	// (3) Workflow session + a window id belonging to ANOTHER session -> 403.
 	const winIds = tmuxEnv.tmux(["list-windows", "-a", "-F", "#{session_name}\t#{window_id}"]).stdout;
-	const cgWin = winIds.split("\n").find((l) => l.startsWith("cg-live\t"))?.split("\t")[1];
-	const personalWin = winIds.split("\n").find((l) => l.startsWith("personal-dev\t"))?.split("\t")[1];
+	const cgWin = winIds
+		.split("\n")
+		.find((l) => l.startsWith("cg-live\t"))
+		?.split("\t")[1];
+	const personalWin = winIds
+		.split("\n")
+		.find((l) => l.startsWith("personal-dev\t"))
+		?.split("\t")[1];
 	assert.ok(cgWin && personalWin, `window ids expected: ${winIds}`);
 	assert.equal((await open({ session: "cg-live", window: personalWin })).status, 403);
 
@@ -1490,7 +1647,6 @@ test("POST /api/tmux/open: auth, workflow scoping, 404 vs 403, =session normaliz
 	assert.match(serverSrc, /session: guard\.parsed\.session/);
 	assert.match(serverSrc, /inventory: guard\.inventory/);
 });
-
 
 // ---------------------------------------------------------------------------
 // Error sanitization tests: CodeQL js/stack-trace-exposure fix
@@ -1526,10 +1682,7 @@ function spyConsoleError() {
 /** Check that a string contains none of the forbidden patterns. */
 function assertNoLeaks(body, forbidden) {
 	for (const pattern of forbidden) {
-		assert.ok(
-			!body.includes(pattern),
-			`response body must not contain "${pattern}", got: ${body}`,
-		);
+		assert.ok(!body.includes(pattern), `response body must not contain "${pattern}", got: ${body}`);
 	}
 }
 
@@ -1565,7 +1718,9 @@ test("GET /api/tmux/pane sanitizes capturePane errors and logs server-side", asy
 	assert.ok(spy.calls.length > 0, "console.error must be called");
 	const logEntries = spy.calls.map((args) => args.join(" "));
 	assert.ok(
-		logEntries.some((entry) => entry.includes("viewer: tmux pane capture failed:") && entry.includes("secret-tmux-sock-42")),
+		logEntries.some(
+			(entry) => entry.includes("viewer: tmux pane capture failed:") && entry.includes("secret-tmux-sock-42"),
+		),
 		`expected log with sentinel path, got: ${logEntries.join(" | ")}`,
 	);
 });

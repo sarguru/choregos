@@ -29,8 +29,20 @@
       "./skills/choregos"
     ]
   },
+  "scripts": {
+    "test": "cd extensions/choregos && node --test",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "check": "biome check .",
+    "check:fix": "biome check --write .",
+    "hooks:install": "git config core.hooksPath .githooks"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12"
   }
 }

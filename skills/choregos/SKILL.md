@@ -99,6 +99,14 @@ Notes & caveats:
 - `git worktree add` only checks out tracked files, so gitignored dependencies (`.venv/`, build output) are missing in a fresh worktree; the worker must install dependencies inside it when the repo needs them.
 - Worktrees are intentionally **not** removed after a PR is opened, so follow-up PR comments can be implemented in place. A stale-worktree sweeper (auto-pruning long-dead worktrees) is **not implemented** and is tracked as future work; clean up manually via `workflow_abort` with `remove_worktree: true`.
 
+## Local verification (worker / reviewer / auditor)
+
+Each implementation is verified against the target repository's OWN configured checks, discovered at run time (this workflow never assumes a specific tool):
+
+- **Worker**: discover the repository's test, lint, format-check, type-check and build commands (`package.json` scripts, `Makefile`, `Justfile`, `pyproject.toml`, `Cargo.toml`, CI definitions or other project configuration), run them before calling `request_review`, fix all failures, and report the commands plus outcomes.
+- **Reviewer**: independently re-run those checks read-only (check-only invocations, never modifying files); `VERDICT: REJECT` when any configured check fails.
+- **Auditor**: repeat the same read-only verification and return `REJECT` with concrete required changes on failure.
+
 ## Loop guards (configured in `~/.pi/agent/workflow.json`)
 
 - `maxPlanRevisions` (default 8) — planning loop with the human.

@@ -17,8 +17,8 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../lib/config-core.mjs";
+import { resumeOrchestrator, spawnDetachedOrchestrator } from "../lib/orchestrator.mjs";
 import { createRun, findRunDirById, runsRoot } from "../lib/state-core.mjs";
-import { spawnDetachedOrchestrator, resumeOrchestrator } from "../lib/orchestrator.mjs";
 import { formatAttachCommand, resolveTmuxBin, tmuxSocketArgs } from "../lib/tmux.mjs";
 import { discoverWorkflows } from "./discovery.mjs";
 import { createViewerServer, viewerStatus } from "./server.mjs";
@@ -110,7 +110,14 @@ async function cmdStart(argv) {
 	}
 
 	const { runDir, state } = await createRun(cwd, config, task, undefined, { phase: "initializing" });
-	const spawned = await spawnDetachedOrchestrator({ config, cwd, runDir, state, model, sessionNameOverride: flags.name });
+	const spawned = await spawnDetachedOrchestrator({
+		config,
+		cwd,
+		runDir,
+		state,
+		model,
+		sessionNameOverride: flags.name,
+	});
 	console.log(`Started workflow run ${state.runId}`);
 	console.log(`Working directory: ${cwd}`);
 	console.log(`Orchestrator model: ${spawned.model}`);
@@ -121,7 +128,9 @@ async function cmdStart(argv) {
 	if (flags.attach) {
 		const { execFileSync } = await import("node:child_process");
 		try {
-			execFileSync(tmuxBin, [...tmuxSocketArgs(config), "attach-session", "-t", `=${spawned.orchestratorSession}`], { stdio: "inherit" });
+			execFileSync(tmuxBin, [...tmuxSocketArgs(config), "attach-session", "-t", `=${spawned.orchestratorSession}`], {
+				stdio: "inherit",
+			});
 		} catch {
 			/* user detached */
 		}
@@ -155,7 +164,7 @@ async function cmdResume(argv) {
 		runDir = await findRunDirById(runsRoot(cwd, config), runId);
 	}
 	if (!runDir) {
-		console.error(`choregos: no workflow run "${runId}" found${flags.cwd ? "" : " under " + runsRoot(cwd, config)}`);
+		console.error(`choregos: no workflow run "${runId}" found${flags.cwd ? "" : ` under ${runsRoot(cwd, config)}`}`);
 		process.exit(1);
 	}
 	const result = await resumeOrchestrator({
@@ -173,7 +182,9 @@ async function cmdResume(argv) {
 	if (flags.attach) {
 		const tmuxBin = resolveTmuxBin(config);
 		try {
-			spawnSync(tmuxBin, [...tmuxSocketArgs(config), "attach-session", "-t", `=${result.orchestratorSession}`], { stdio: "inherit" });
+			spawnSync(tmuxBin, [...tmuxSocketArgs(config), "attach-session", "-t", `=${result.orchestratorSession}`], {
+				stdio: "inherit",
+			});
 		} catch {
 			/* user detached */
 		}
@@ -207,7 +218,9 @@ async function cmdUi(argv) {
 			console.log(`Viewer running: pid ${status.pid} at ${status.url}`);
 			if (status.token) console.log(`Authenticated URL: ${viewerUrl(status)}`);
 		} else if (status.lockPresent) {
-			console.error("Viewer is not running but a stale lock exists (delete <runsRoot>/.viewer.json if needed). Start it with: choregos ui");
+			console.error(
+				"Viewer is not running but a stale lock exists (delete <runsRoot>/.viewer.json if needed). Start it with: choregos ui",
+			);
 			process.exit(1);
 		} else {
 			console.log("Viewer is not running. Start it with: choregos ui");
@@ -240,7 +253,12 @@ async function cmdUi(argv) {
 		}
 		const child = spawn(
 			process.execPath,
-			[resolve(THIS_DIR, "cli.mjs"), "ui", ...(flags.port ? ["--port", String(config.viewer.port)] : []), ...(flags.host ? ["--host", flags.host] : [])],
+			[
+				resolve(THIS_DIR, "cli.mjs"),
+				"ui",
+				...(flags.port ? ["--port", String(config.viewer.port)] : []),
+				...(flags.host ? ["--host", flags.host] : []),
+			],
 			{ cwd, detached: true, stdio: "ignore", env: { ...process.env, WF_UI_CHILD: "1" } },
 		);
 		child.unref();
@@ -319,7 +337,9 @@ export function formatRunDetails(run, configOrSocket) {
 		lines.push(`             workspace: in-place (${run.workspace.reason})`);
 	}
 	if (run.orchestrator?.tmuxSession) {
-		lines.push(`             orchestrator: ${run.orchestrator.tmuxSession} (${run.orchestratorAlive ? "live" : "DEAD"})`);
+		lines.push(
+			`             orchestrator: ${run.orchestrator.tmuxSession} (${run.orchestratorAlive ? "live" : "DEAD"})`,
+		);
 	}
 	if (run.primaryTmuxTarget) {
 		lines.push(`             jump: ${formatAttachCommand(run.primaryTmuxTarget, configOrSocket)}`);

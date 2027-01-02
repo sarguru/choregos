@@ -275,7 +275,7 @@ function renderCard(run) {
 /** Compact branch pill for repo-local worktree isolation (null when not isolated). */
 function workspacePill(run) {
   const ws = run?.workspace;
-  if (!ws || !ws.isolated || !ws.branch) return null;
+  if (!ws?.isolated || !ws.branch) return null;
   // An intentionally removed worktree wins over a bare "missing" directory.
   const missing = ws.removedAt ? " (removed)" : ws.exists === false ? " (missing)" : "";
   return el("span", { class: `pill branch${missing ? " dead" : ""}`, title: ws.worktreePath ?? "" }, `${ws.branch}${missing}`);
@@ -286,7 +286,7 @@ const ACTIVE_PHASES = new Set(["planning", "implementing", "auditing"]);
 /** True when the primary target is a subagent window of THIS run's tmux session. */
 function isAgentWindowTarget(run) {
   const t = run.primaryTmuxTarget;
-  if (!t || !t.includes(":")) return false;
+  if (!t?.includes(":")) return false;
   return t.split(":")[0] === run.tmuxSession;
 }
 
@@ -425,16 +425,16 @@ async function copyText(text) {
   if (window.isSecureContext && typeof navigator !== "undefined" && navigator?.clipboard && typeof navigator.clipboard.writeText === "function") {
     try {
       await navigator.clipboard.writeText(value);
-      toast("Copied: " + value);
+      toast(`Copied: ${value}`);
       return true;
     } catch { /* fall through to the synchronous fallback */ }
   }
   // Non-secure contexts must stay SYNCHRONOUS so execCommand runs in the gesture.
   if (fallbackCopyText(value)) {
-    toast("Copied: " + value);
+    toast(`Copied: ${value}`);
     return true;
   }
-  toast("Copy failed — command: " + value, 8000);
+  toast(`Copy failed — command: ${value}`, 8000);
   return false;
 }
 
@@ -507,7 +507,7 @@ function paneTargetsFor(run) {
       }
     } else {
       const win = run.activeStep?.tmuxWindow ?? null;
-      targets.push({ label: "Agent", target: win && win.includes(":") ? win : win ? `${run.tmuxSession}:${win}` : run.tmuxSession });
+      targets.push({ label: "Agent", target: win?.includes(":") ? win : win ? `${run.tmuxSession}:${win}` : run.tmuxSession });
     }
   }
   return targets;
@@ -721,9 +721,9 @@ function setSnapshot(snapshot) {
 async function refresh() {
   try {
     setSnapshot(await api("/api/workflows"));
-    $("#sseStatus").textContent = "refreshed " + new Date().toLocaleTimeString();
+    $("#sseStatus").textContent = `refreshed ${new Date().toLocaleTimeString()}`;
   } catch (error) {
-    $("#sseStatus").textContent = "error: " + error.message;
+    $("#sseStatus").textContent = `error: ${error.message}`;
   }
 }
 

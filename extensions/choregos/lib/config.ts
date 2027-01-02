@@ -7,14 +7,14 @@
  */
 import {
 	defaultConfig as defaultConfigImpl,
-	loadConfig as loadConfigImpl,
-	mergeConfig as mergeConfigImpl,
-	validateConfig as validateConfigImpl,
 	findBinary as findBinaryImpl,
-	safeJsonConfigForEnv as safeJsonConfigForEnvImpl,
-	PROJECT_CONFIG_REL_PATH as PROJECT_CONFIG_REL_PATH_IMPL,
 	GLOBAL_ONLY_KEYS as GLOBAL_ONLY_KEYS_IMPL,
 	globalConfigPath,
+	loadConfig as loadConfigImpl,
+	mergeConfig as mergeConfigImpl,
+	PROJECT_CONFIG_REL_PATH as PROJECT_CONFIG_REL_PATH_IMPL,
+	safeJsonConfigForEnv as safeJsonConfigForEnvImpl,
+	validateConfig as validateConfigImpl,
 } from "./config-core.mjs";
 
 export interface AgyRole {
@@ -148,7 +148,11 @@ export function mergeConfig(base: WorkflowConfig, patch: unknown): WorkflowConfi
  * in (default: false); binary overrides from project configs are always ignored.
  */
 export async function loadConfig(cwd: string, projectTrusted = false): Promise<LoadedConfig> {
-	const result = (await loadConfigImpl(cwd, projectTrusted)) as { config: WorkflowConfig; sources: string[]; warnings: string[] };
+	const result = (await loadConfigImpl(cwd, projectTrusted)) as {
+		config: WorkflowConfig;
+		sources: string[];
+		warnings: string[];
+	};
 	return result;
 }
 

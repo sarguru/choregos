@@ -5,13 +5,15 @@
  * Tailscale/non-localhost exposure with mandatory token auth. Singleton lockfile
  * at <runsRoot>/.viewer.json (mode 0600).
  */
-import { createServer } from "node:http";
+
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
-import { randomBytes } from "node:crypto";
-import { dirname, basename, join, resolve, sep } from "node:path";
+import { createServer } from "node:http";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defaultConfig } from "../lib/config-core.mjs";
+import { abortRunOnDisk, recoverRunOnDisk, resumeOrchestrator } from "../lib/orchestrator.mjs";
 import { isProcessAlive, isSafeRunId, runsRoot } from "../lib/state-core.mjs";
 import {
 	capturePane,
@@ -20,12 +22,11 @@ import {
 	killProcessGroup,
 	killSession,
 	killWindow,
-	openInTerminal,
 	listTmuxInventory,
+	openInTerminal,
 	parseTmuxTarget,
 	sendToPane,
 } from "../lib/tmux.mjs";
-import { abortRunOnDisk, recoverRunOnDisk, resumeOrchestrator } from "../lib/orchestrator.mjs";
 import { discoverWorkflows } from "./discovery.mjs";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -117,9 +118,7 @@ export function createViewerServer(options = {}) {
 	const port = options.port ?? viewerCfg.port ?? 7745;
 	const bindHost = options.bindHost ?? host;
 	const remoteMode = options.remoteMode ?? !isLocalHost(host);
-	const allowedHosts = [
-		...(options.allowedHosts ?? viewerCfg.allowedHosts ?? []),
-	];
+	const allowedHosts = [...(options.allowedHosts ?? viewerCfg.allowedHosts ?? [])];
 	const token = options.authToken ?? viewerCfg.authToken ?? randomBytes(32).toString("hex");
 	const startedAt = new Date().toISOString();
 
@@ -135,7 +134,9 @@ export function createViewerServer(options = {}) {
 	function buildAllowedHostSet() {
 		const set = new Set();
 		const addExact = (value) => {
-			const v = String(value ?? "").trim().toLowerCase();
+			const v = String(value ?? "")
+				.trim()
+				.toLowerCase();
 			if (v) set.add(v);
 		};
 		// Exact host:port forms (with the configured/loopback ports).
@@ -151,7 +152,10 @@ export function createViewerServer(options = {}) {
 		}
 		// Bare (portless) forms of the CONFIGURED hosts only — never arbitrary hosts.
 		for (const h of [host, bindHost, ...allowedHosts]) {
-			const bare = String(h ?? "").trim().toLowerCase().replace(/:\d+$/, "");
+			const bare = String(h ?? "")
+				.trim()
+				.toLowerCase()
+				.replace(/:\d+$/, "");
 			if (bare) set.add(bare);
 		}
 		// Bare allowedHosts entries (hostname or IP WITHOUT an explicit :port) also
@@ -160,7 +164,9 @@ export function createViewerServer(options = {}) {
 		// port). Without this, an authenticated POST to a Tailscale host listed bare
 		// in allowedHosts would be rejected as "foreign Origin" (403).
 		for (const h of allowedHosts) {
-			const raw = String(h ?? "").trim().toLowerCase();
+			const raw = String(h ?? "")
+				.trim()
+				.toLowerCase();
 			if (!raw) continue;
 			if (/^\[[0-9a-f:.]+\]$/.test(raw)) {
 				// Bracketed IPv6 literal: host:port form is [addr]:port.
@@ -235,7 +241,10 @@ export function createViewerServer(options = {}) {
 		if (!origin) return true; // non-browser clients (curl, CLI) send no Origin
 		try {
 			const u = new URL(origin);
-			return allowedHostSet.has(u.host) || allowedHostSet.has(`${u.hostname}:${u.port || (u.protocol === "https:" ? 443 : 80)}`);
+			return (
+				allowedHostSet.has(u.host) ||
+				allowedHostSet.has(`${u.hostname}:${u.port || (u.protocol === "https:" ? 443 : 80)}`)
+			);
 		} catch {
 			return false;
 		}
@@ -264,7 +273,7 @@ export function createViewerServer(options = {}) {
 				if (!data.trim()) return resolvePromise({});
 				try {
 					resolvePromise(JSON.parse(data));
-				} catch (error) {
+				} catch (_error) {
 					rejectPromise(new Error("invalid JSON body"));
 				}
 			});
@@ -356,7 +365,11 @@ export function createViewerServer(options = {}) {
 				// /api/health requires valid auth (header, cookie, or the ?token=
 				// bootstrap above).
 				if (!authed(req)) {
-					return sendText(res, 401, "Unauthorized: provide X-WF-Token header, Authorization: Bearer <token>, wf_token cookie, or ?token=<token> on GET /");
+					return sendText(
+						res,
+						401,
+						"Unauthorized: provide X-WF-Token header, Authorization: Bearer <token>, wf_token cookie, or ?token=<token> on GET /",
+					);
 				}
 			}
 
@@ -385,7 +398,9 @@ export function createViewerServer(options = {}) {
 				// still corrupt String.replace semantics or break out of the script tag.
 				// Use a replacement CALLBACK (no $-pattern interpretation) and escape
 				// "<" as \u003c so no literal "</script>" can ever appear in the output.
-				html = html.replace('"__WF_TOKEN__"', () => JSON.stringify(embeddedToken).replace(/</g, "\\u003c")).replaceAll("__WF_PORT__", String(effectivePort));
+				html = html
+					.replace('"__WF_TOKEN__"', () => JSON.stringify(embeddedToken).replace(/</g, "\\u003c"))
+					.replaceAll("__WF_PORT__", String(effectivePort));
 				return sendText(res, 200, html, "text/html; charset=utf-8");
 			}
 
@@ -474,7 +489,8 @@ export function createViewerServer(options = {}) {
 				}
 				const info = await stat(realCandidate).catch(() => undefined);
 				if (!info?.isFile()) return sendText(res, 404, "Artifact is not a file");
-				if (info.size > MAX_ARTIFACT_BYTES) return sendText(res, 413, `Artifact too large (cap ${MAX_ARTIFACT_BYTES} bytes)`);
+				if (info.size > MAX_ARTIFACT_BYTES)
+					return sendText(res, 413, `Artifact too large (cap ${MAX_ARTIFACT_BYTES} bytes)`);
 				const content = await readFile(realCandidate);
 				return sendJson(res, 200, { path: rel, size: info.size, content: content.toString("utf8") });
 			}
@@ -486,7 +502,10 @@ export function createViewerServer(options = {}) {
 				if (!guard.ok) {
 					// 404 with JSON body (includes attachCommand), or 403 as text.
 					if (guard.status === 404) {
-						return sendJson(res, 404, { error: guard.error, ...(guard.attachCommand ? { attachCommand: guard.attachCommand } : {}) });
+						return sendJson(res, 404, {
+							error: guard.error,
+							...(guard.attachCommand ? { attachCommand: guard.attachCommand } : {}),
+						});
 					}
 					return sendText(res, 403, guard.error);
 				}
@@ -574,7 +593,11 @@ export function createViewerServer(options = {}) {
 						}
 						const base = basename(realPidPath);
 						if ((base !== "step.pid" && base !== "orch.pid") || !realPidPath.startsWith(realRunsRoot + sep)) {
-							return sendText(res, 403, "Forbidden: stepPidPath must be a step.pid/orch.pid inside the workflow runs directory");
+							return sendText(
+								res,
+								403,
+								"Forbidden: stepPidPath must be a step.pid/orch.pid inside the workflow runs directory",
+							);
 						}
 					}
 				}
@@ -627,7 +650,11 @@ export function createViewerServer(options = {}) {
 		} catch (error) {
 			console.error("viewer: request failed:", path, error);
 			if (res.headersSent) {
-				try { res.end(); } catch { /* ignore */ }
+				try {
+					res.end();
+				} catch {
+					/* ignore */
+				}
 				return;
 			}
 			return sendText(res, 500, "Internal server error");
@@ -672,7 +699,15 @@ export function createViewerServer(options = {}) {
 			// Localhost also gets an authenticated URL (?token= cookie bootstrap): the
 			// CLI/viewer UX opens it so mutations work seamlessly after Phase 0.
 			const url = remoteMode ? authenticatedUrl : baseUrl;
-			await writeViewerLock(config, { pid: process.pid, host: displayHost, port: actualPort, url: baseUrl, token, startedAt, remoteMode });
+			await writeViewerLock(config, {
+				pid: process.pid,
+				host: displayHost,
+				port: actualPort,
+				url: baseUrl,
+				token,
+				startedAt,
+				remoteMode,
+			});
 			return { url, authenticatedUrl, token, port: actualPort };
 		},
 		async stop() {
@@ -728,7 +763,11 @@ function guardTmuxTarget(config, target, opts = {}) {
 					attachCommand: formatAttachCommand(session, config),
 				};
 			}
-			return { ok: false, status: 403, error: `Forbidden: window ${parsed.window} does not belong to session ${session}` };
+			return {
+				ok: false,
+				status: 403,
+				error: `Forbidden: window ${parsed.window} does not belong to session ${session}`,
+			};
 		}
 	}
 	if (parsed.pane && parsed.session) {
@@ -741,4 +780,4 @@ function guardTmuxTarget(config, target, opts = {}) {
 	return { ok: true, parsed: { ...parsed, session }, inventory };
 }
 
-export { timingSafeEqualStr, isLocalHost };
+export { isLocalHost, timingSafeEqualStr };

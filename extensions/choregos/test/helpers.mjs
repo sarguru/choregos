@@ -7,28 +7,133 @@
  * - Temp run/config fixtures with fake pi/agy binaries.
  */
 import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import * as nodeHttp from "node:http";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { homedir } from "node:os";
+import { ensureUtf8Locale } from "../lib/tmux.mjs";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const EXT_DIR = resolve(THIS_DIR, "..");
+const JITI_REL = join("node_modules", "jiti", "lib", "jiti.mjs");
 
-/** Locate the jiti bundled with the installed pi release (for loading .ts modules). */
-function findJitiPath() {
-	const releasesDir = join(homedir(), ".pi/agent/install/releases");
-	if (existsSync(releasesDir)) {
-		const releases = readdirSync(releasesDir).sort().reverse();
-		for (const release of releases) {
-			const candidate = join(releasesDir, release, "node_modules/jiti/lib/jiti.mjs");
-			if (existsSync(candidate)) return candidate;
-		}
+function isFile(value) {
+	try {
+		return statSync(value).isFile();
+	} catch {
+		return false;
 	}
-	throw new Error("Could not locate jiti (pi installation) for TypeScript test imports.");
+}
+
+/** jiti entry point inside a node_modules root, or undefined. */
+function jitiIn(root) {
+	const candidate = join(root, JITI_REL);
+	return isFile(candidate) ? candidate : undefined;
+}
+
+/** Explicit JITI_PATH override (a file, or a dir containing lib/jiti.mjs). */
+function fromExplicitEnv(envPath) {
+	if (!envPath) return undefined;
+	const value = String(envPath);
+	if (isFile(value)) return resolve(value);
+	const nested = join(value, "lib", "jiti.mjs");
+	return isFile(nested) ? resolve(nested) : undefined;
+}
+
+/** Newest pi release under ~/.pi/agent/install/releases shipping a bundled jiti. */
+function fromPiReleases(releasesDir) {
+	if (!existsSync(releasesDir)) return undefined;
+	let releases = [];
+	try {
+		releases = readdirSync(releasesDir);
+	} catch {
+		return undefined;
+	}
+	for (const release of releases.sort().reverse()) {
+		const candidate = join(releasesDir, release, JITI_REL);
+		if (isFile(candidate)) return candidate;
+	}
+	return undefined;
+}
+
+/** Default `require.resolve` implementation (bound to this module's own path). */
+function defaultResolvePkg(specifier) {
+	return createRequire(import.meta.url).resolve(specifier);
+}
+
+/**
+ * `require.resolve("jiti/package.json")` walks every ancestor node_modules (so it
+ * also finds a jiti installed above the current directory, e.g. when running
+ * inside `.choregos/worktrees/<runId>`). The resolved manifest lives INSIDE the
+ * jiti package, so its entry point is `lib/jiti.mjs` next to it.
+ */
+function fromRequireResolve(resolvePkg) {
+	const pkgPath = resolvePkg("jiti/package.json");
+	if (!pkgPath) return undefined;
+	const candidate = join(dirname(pkgPath), "lib", "jiti.mjs");
+	return isFile(candidate) ? candidate : undefined;
+}
+
+/** Local node_modules fallbacks (explicit roots, then the require.resolve walk). */
+function fromLocalNodeModules(candidateRoots, resolvePkg) {
+	for (const root of candidateRoots) {
+		const found = jitiIn(root);
+		if (found) return found;
+	}
+	try {
+		return fromRequireResolve(resolvePkg);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Resolve the jiti used to load TypeScript modules in tests.
+ *
+ * Lookup order (first hit wins):
+ *   1. explicit `JITI_PATH` env override;
+ *   2. the jiti bundled with an installed pi release
+ *      (`~/.pi/agent/install/releases/<newest>/node_modules/jiti`);
+ *   3. a locally installed `node_modules/jiti` (extension dir, repo root, then
+ *      the usual ancestor lookup via `require.resolve("jiti/package.json")`).
+ *
+ * Overridable inputs (`opts`): `envPath`/`env` for the JITI_PATH override,
+ * `releasesDir`, `candidateRoots`, and `resolvePkg` (defaults to
+ * `createRequire(import.meta.url).resolve`; set `useRequireResolve: false` or a
+ * stub `resolvePkg` to exercise the fallback chain in isolation).
+ */
+export function resolveJitiPath(opts = {}) {
+	const env = opts.env ?? process.env;
+	const explicit = fromExplicitEnv(opts.envPath ?? env.JITI_PATH);
+	if (explicit) return explicit;
+	const releasesDir = opts.releasesDir ?? join(homedir(), ".pi/agent/install/releases");
+	const fromPi = fromPiReleases(releasesDir);
+	if (fromPi) return fromPi;
+	const candidateRoots = opts.candidateRoots ?? [EXT_DIR, resolve(EXT_DIR, "..", "..")];
+	const resolvePkg = opts.resolvePkg ?? (opts.useRequireResolve === false ? () => undefined : defaultResolvePkg);
+	const local = fromLocalNodeModules(candidateRoots, resolvePkg);
+	if (local) return local;
+	throw new Error(
+		`Could not locate jiti for TypeScript test imports. Checked: JITI_PATH env override, ${releasesDir}/*/${JITI_REL}, and ${JITI_REL} under ${candidateRoots.join(", ")}.`,
+	);
+}
+
+/** Locate the jiti used for loading .ts modules (see resolveJitiPath). */
+export function findJitiPath() {
+	return resolveJitiPath();
 }
 
 /** file:// URL of the bundled jiti (for launcher child processes). */
@@ -112,6 +217,9 @@ export const TMUX_STRIP_KEYS = new Set(["TMUX", "TMUX_PANE", "TMUX_PLUGIN_MANAGE
  *  TMUX_TMPDIR is PRESERVED (it points at the isolated socket dir). When TMUX
  *  is set, tmux clients join the parent server and ignore TMUX_TMPDIR — the
  *  root cause of earlier cycles killing the worker's own tmux session.
+ *
+ *  The locale is also normalized to UTF-8 (shared with production code via
+ *  ensureUtf8Locale) so tmux `-F` output keeps its tab separators.
  */
 export function stripTmuxVars(env) {
 	const out = {};
@@ -119,7 +227,7 @@ export function stripTmuxVars(env) {
 		if (TMUX_STRIP_KEYS.has(key)) continue;
 		out[key] = value;
 	}
-	return out;
+	return ensureUtf8Locale(out);
 }
 
 // Sanitize THIS process immediately at import time: production code
@@ -328,8 +436,15 @@ function braceBalancedEnd(source, start) {
 		const top = stack[stack.length - 1];
 		const ch = source[i];
 		if (top.kind === "template") {
-			if (ch === "\\") { i += 2; continue; }
-			if (ch === "`") { stack.pop(); i++; continue; }
+			if (ch === "\\") {
+				i += 2;
+				continue;
+			}
+			if (ch === "`") {
+				stack.pop();
+				i++;
+				continue;
+			}
 			if (ch === "$" && source[i + 1] === "{") {
 				stack.push({ kind: "code", depth: 0 });
 				i += 2;
@@ -359,14 +474,20 @@ function braceBalancedEnd(source, start) {
 				let inClass = false;
 				while (k < source.length) {
 					const c3 = source[k];
-					if (c3 === "\\") { k += 2; continue; }
+					if (c3 === "\\") {
+						k += 2;
+						continue;
+					}
 					if (c3 === "[") inClass = true;
 					else if (c3 === "]") inClass = false;
 					else if (c3 === "/" && !inClass) break;
 					else if (c3 === "\n") break; // not a regex after all
 					k++;
 				}
-				if (k < source.length && source[k] === "/") { i = k + 1; continue; }
+				if (k < source.length && source[k] === "/") {
+					i = k + 1;
+					continue;
+				}
 			}
 			i++;
 		} else if (ch === '"' || ch === "'") {
@@ -481,9 +602,12 @@ export async function loadUiHelpers(opts = {}) {
 					},
 				};
 				let v = "";
-				Object.defineProperty(node, "value", { get: () => v, set: (nv) => {
-					v = String(nv);
-				} });
+				Object.defineProperty(node, "value", {
+					get: () => v,
+					set: (nv) => {
+						v = String(nv);
+					},
+				});
 				if (tag === "textarea") lastTextarea = node;
 				return node;
 			},
@@ -503,9 +627,11 @@ export async function loadUiHelpers(opts = {}) {
 			return {
 				rangeCount: 1,
 				getRangeAt() {
-					return { cloneRange() {
-						return { __saved: true };
-					} };
+					return {
+						cloneRange() {
+							return { __saved: true };
+						},
+					};
 				},
 				removeAllRanges() {},
 				addRange() {
@@ -529,8 +655,23 @@ export async function loadUiHelpers(opts = {}) {
 				: clipboardMode === "absent"
 					? { clipboard: undefined }
 					: clipboardMode === "reject"
-						? { clipboard: { writeText: async (t) => { calls.written.push(t); const e = new Error("NotAllowedError: write failed"); e.name = "NotAllowedError"; throw e; } } }
-						: { clipboard: { writeText: async (t) => { calls.written.push(t); } } };
+						? {
+								clipboard: {
+									writeText: async (t) => {
+										calls.written.push(t);
+										const e = new Error("NotAllowedError: write failed");
+										e.name = "NotAllowedError";
+										throw e;
+									},
+								},
+							}
+						: {
+								clipboard: {
+									writeText: async (t) => {
+										calls.written.push(t);
+									},
+								},
+							};
 		Object.defineProperty(globalThis, "navigator", { configurable: true, value: navValue });
 	};
 	const restoreGlobals = (saved) => {
@@ -614,7 +755,7 @@ export async function loadUiHelpers(opts = {}) {
 					const returned = await api.copyText(text);
 					return { threw: false, returned, calls };
 				} catch (error) {
-					return { threw: true, error: error instanceof Error ? error.stack ?? String(error) : String(error), calls };
+					return { threw: true, error: error instanceof Error ? (error.stack ?? String(error)) : String(error), calls };
 				}
 			}),
 	};
@@ -623,14 +764,11 @@ export async function loadUiHelpers(opts = {}) {
 /** Minimal HTTP request helper that allows custom Host headers (undici forbids them). */
 export function httpRequest(port, path, { method = "GET", headers = {}, body, host = "127.0.0.1" } = {}) {
 	return new Promise((resolvePromise, rejectPromise) => {
-		const req = nodeHttp.request(
-			{ host, port, path, method, headers },
-			(res) => {
-				let data = "";
-				res.on("data", (chunk) => (data += chunk));
-				res.on("end", () => resolvePromise({ status: res.statusCode, headers: res.headers, body: data }));
-			},
-		);
+		const req = nodeHttp.request({ host, port, path, method, headers }, (res) => {
+			let data = "";
+			res.on("data", (chunk) => (data += chunk));
+			res.on("end", () => resolvePromise({ status: res.statusCode, headers: res.headers, body: data }));
+		});
 		req.on("error", rejectPromise);
 		if (body !== undefined) req.write(typeof body === "string" ? body : JSON.stringify(body));
 		req.end();

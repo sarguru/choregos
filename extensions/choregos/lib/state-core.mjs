@@ -4,10 +4,11 @@
  * Used by both the TypeScript extension modules (via jiti) and the standalone
  * Node web viewer / CLI (`web/*.mjs`, `bin/choregos`). Zero dependencies.
  */
-import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
-import { basename, resolve, sep } from "node:path";
+
 import { createHash, randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { basename, resolve, sep } from "node:path";
 import { expandHome } from "./config-core.mjs";
 
 // Re-export so lib/state.ts (and anything importing state-core) can use the
@@ -47,11 +48,13 @@ export function nowIso() {
 }
 
 export function sanitizeTmuxName(value) {
-	return String(value ?? "")
-		.replace(/[^A-Za-z0-9_-]/g, "-")
-		.replace(/-+/g, "-")
-		.slice(0, 48)
-		.replace(/^-+|-+$/g, "") || "cg";
+	return (
+		String(value ?? "")
+			.replace(/[^A-Za-z0-9_-]/g, "-")
+			.replace(/-+/g, "-")
+			.slice(0, 48)
+			.replace(/^-+|-+$/g, "") || "cg"
+	);
 }
 
 /** Root directory holding all workflow runs (configurable; ~ expands to home). */
@@ -68,7 +71,10 @@ export function runsRoot(cwd, config) {
 export function projectKeyFor(cwd) {
 	const abs = resolve(cwd);
 	const hash = createHash("sha1").update(abs).digest("hex").slice(0, 8);
-	const name = basename(abs).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 40) || "project";
+	const name =
+		basename(abs)
+			.replace(/[^A-Za-z0-9._-]/g, "-")
+			.slice(0, 40) || "project";
 	return `${name}-${hash}`;
 }
 
@@ -180,7 +186,9 @@ export function assertInsideRoot(root, target) {
 export async function createRun(cwd, config, task, runId, opts = {}) {
 	const id = runId !== undefined && runId !== "" ? runId : newRunId();
 	if (!isSafeRunId(id)) {
-		throw new Error(`Invalid workflow run ID "${id}": must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/ with no path separators or "."/"..".`);
+		throw new Error(
+			`Invalid workflow run ID "${id}": must match /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/ with no path separators or "."/"..".`,
+		);
 	}
 	const root = projectRunsDir(cwd, config);
 	const runDir = resolve(root, id);
