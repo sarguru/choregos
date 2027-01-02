@@ -1,13 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { WorkflowConfig } from "./config.js";
 import { safeJsonConfigForEnv } from "./config.js";
+import { abortRunOnDisk, recoverRunOnDisk, resumeOrchestrator, spawnDetachedOrchestrator } from "./orchestrator.mjs";
 import {
 	AUDITOR_SCHEMA,
-	PLANNER_SCHEMA,
+	type AuditStructured,
 	buildAuditorPrompt,
 	buildPlannerPrompt,
 	buildPlannerRevisionPrompt,
@@ -15,40 +16,34 @@ import {
 	buildReviewerSystemPrompt,
 	buildWorkerPrompt,
 	buildWorkerSystemPrompt,
+	PLANNER_SCHEMA,
+	type PlannerStructured,
 	parseReviewOutput,
 	renderAuditMarkdown,
 	renderPlanMarkdown,
-	type AuditStructured,
-	type PlannerStructured,
 } from "./prompts.js";
 import { killTmuxSession, runStep, type StepResult } from "./runner.js";
-import { formatAttachCommand, resolveTmuxBin, tmuxRun } from "./tmux.mjs";
 import {
-	abortRunOnDisk,
-	recoverRunOnDisk,
-	resumeOrchestrator,
-	spawnDetachedOrchestrator,
-} from "./orchestrator.mjs";
-import { isProcessAlive } from "./state-core.mjs";
-import {
-	SAFE_GIT_FLAGS as SAFE_GIT_FLAGS_IMPL,
-	ensureRunWorktree,
-	formatWorkspaceLine as formatWorkspaceLineImpl,
-	resolveWorkCwd as resolveWorkCwdImpl,
-	workspaceDivergenceWarning,
-} from "./worktree.mjs";
-import {
+	type ActiveStepMeta,
 	createRun,
 	loadState,
+	type RunState,
 	recordHistory,
 	recordHistorySafe,
 	resolveRunDir,
 	saveState,
-	writeFileAtomic,
-	type ActiveStepMeta,
-	type RunState,
 	type WorkspaceMeta,
+	writeFileAtomic,
 } from "./state.js";
+import { isProcessAlive } from "./state-core.mjs";
+import { formatAttachCommand, resolveTmuxBin, tmuxRun } from "./tmux.mjs";
+import {
+	ensureRunWorktree,
+	formatWorkspaceLine as formatWorkspaceLineImpl,
+	resolveWorkCwd as resolveWorkCwdImpl,
+	SAFE_GIT_FLAGS as SAFE_GIT_FLAGS_IMPL,
+	workspaceDivergenceWarning,
+} from "./worktree.mjs";
 
 export interface WorkspaceDiff {
 	/** Stable 5-key shape (asserted by the test suite); must not grow. */
@@ -107,7 +102,10 @@ export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS, bas
 	// An explicit baseRef (e.g. the run's workspace.baseCommit) captures worker
 	// commits too; filesChanged then merges `git diff --name-only <baseRef>` with
 	// the porcelain status list so committed, modified AND untracked files all appear.
-	const hasBase = Boolean(baseRef) && baseRef !== "HEAD" && git(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]).status === 0;
+	const hasBase =
+		Boolean(baseRef) &&
+		baseRef !== "HEAD" &&
+		git(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]).status === 0;
 	// NOTE: `git diff` does NOT accept `-unormal` (it exits 129 and yields an
 	// empty diff); only `git status -u<mode>` takes that form. Default unified
 	// context (3) is used for diffs.
@@ -122,7 +120,8 @@ export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS, bas
 	} else if (hasHead) {
 		diff = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "HEAD"]).stdout ?? "";
 	} else {
-		const cached = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached"]).stdout ?? "";
+		const cached =
+			git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv", "--cached"]).stdout ?? "";
 		const unstaged = git(["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv"]).stdout ?? "";
 		diff = `${cached}${unstaged}`;
 	}
@@ -135,7 +134,10 @@ export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS, bas
 	const cappedChanged = filesChanged.slice(0, MAX_DIFF_FILES);
 	const cappedUntracked = untracked.slice(0, MAX_DIFF_FILES);
 	if (cappedUntracked.length > 0) {
-		const more = untracked.length > MAX_DIFF_FILES ? `\n... (${untracked.length - MAX_DIFF_FILES} more untracked files omitted)` : "";
+		const more =
+			untracked.length > MAX_DIFF_FILES
+				? `\n... (${untracked.length - MAX_DIFF_FILES} more untracked files omitted)`
+				: "";
 		full = `${diff}\n## Untracked files (read them in the workspace)\n${cappedUntracked.map((f) => `- ${f}`).join("\n")}${more}\n`;
 	}
 	return { isGit: true, statusText, filesChanged: cappedChanged, diffText: full, truncated };
@@ -146,7 +148,11 @@ export function collectWorkspaceDiff(cwd: string, maxChars = MAX_DIFF_CHARS, bas
  * worktree, `workspaceMeta` supplies the diff base (baseCommit) and enriches
  * workspace.json with branch/worktree/base metadata.
  */
-async function writeWorkspaceSnapshot(dir: string, cwd: string, workspaceMeta?: WorkspaceMeta | null): Promise<WorkspaceDiff> {
+async function writeWorkspaceSnapshot(
+	dir: string,
+	cwd: string,
+	workspaceMeta?: WorkspaceMeta | null,
+): Promise<WorkspaceDiff> {
 	const baseRef = workspaceMeta?.baseCommit || "HEAD";
 	const wd = collectWorkspaceDiff(cwd, MAX_DIFF_CHARS, baseRef);
 	await mkdir(dir, { recursive: true });
@@ -304,9 +310,7 @@ export async function runReviewer(opts: ReviewerRunOptions): Promise<ReviewerRun
 	const reviewsDir = resolve(workerDir, "reviews");
 	const reviewDir = resolve(reviewsDir, `review-${opts.reviewNumber}`);
 	await mkdir(reviewDir, { recursive: true });
-	const spec = existsSync(opts.specPath)
-		? await readFile(opts.specPath, "utf8")
-		: "(spec file missing)";
+	const spec = existsSync(opts.specPath) ? await readFile(opts.specPath, "utf8") : "(spec file missing)";
 	const wd = collectWorkspaceDiff(opts.cwd, MAX_DIFF_CHARS, opts.baseCommit || "HEAD");
 	const prompt = buildReviewerPrompt({
 		task: opts.task,
@@ -425,9 +429,8 @@ function nextHint(state: RunState, config: WorkflowConfig): string {
 }
 
 function planTextFromResult(result: StepResult): { markdown: string; structured?: PlannerStructured } {
-	const structured = result.structured && typeof result.structured === "object"
-		? (result.structured as PlannerStructured)
-		: undefined;
+	const structured =
+		result.structured && typeof result.structured === "object" ? (result.structured as PlannerStructured) : undefined;
 	const markdown = renderPlanMarkdown(structured, result.text);
 	return { markdown, structured };
 }
@@ -583,11 +586,14 @@ export async function startWorkflow(opts: {
 	onUpdate?: (text: string) => void;
 }): Promise<StartWorkflowResult> {
 	const insideDetachedOrchestrator = process.env.PI_WORKFLOW_DETACHED === "1";
-	let mode = opts.mode ?? (insideDetachedOrchestrator ? "inline" : opts.config.workflow?.defaultMode ?? "detached");
+	let mode = opts.mode ?? (insideDetachedOrchestrator ? "inline" : (opts.config.workflow?.defaultMode ?? "detached"));
 	// No tmux => inline automatically (unless the user explicitly asked for detached).
 	if (!opts.config.tmux.enabled && !opts.mode) mode = "inline";
 	if (mode === "detached" && opts.mode === "detached" && !opts.config.tmux.enabled) {
-		return { ok: false, error: "Cannot start in detached mode: tmux is disabled (tmux.enabled=false) or the tmux binary is unavailable." };
+		return {
+			ok: false,
+			error: "Cannot start in detached mode: tmux is disabled (tmux.enabled=false) or the tmux binary is unavailable.",
+		};
 	}
 
 	if (mode === "detached") {
@@ -597,9 +603,14 @@ export async function startWorkflow(opts: {
 		try {
 			resolveTmuxBin(opts.config); // throws clearly when tmux is unavailable
 		} catch (error) {
-			return { ok: false, error: `Detached mode requires tmux: ${error instanceof Error ? error.message : String(error)}` };
+			return {
+				ok: false,
+				error: `Detached mode requires tmux: ${error instanceof Error ? error.message : String(error)}`,
+			};
 		}
-		const { runDir, state } = await createRun(opts.cwd, opts.config, opts.task ?? "", opts.runId, { phase: "initializing" });
+		const { runDir, state } = await createRun(opts.cwd, opts.config, opts.task ?? "", opts.runId, {
+			phase: "initializing",
+		});
 		const spawned = await spawnDetachedOrchestrator({
 			config: opts.config,
 			cwd: opts.cwd,
@@ -639,7 +650,15 @@ export async function startWorkflow(opts: {
 		if (runDir) {
 			const state = await loadState(runDir);
 			if (state.phase === "initializing") {
-				return runPlannerForRun({ config: opts.config, cwd: opts.cwd, runDir, state, hints: opts.hints, signal: opts.signal, onUpdate: opts.onUpdate });
+				return runPlannerForRun({
+					config: opts.config,
+					cwd: opts.cwd,
+					runDir,
+					state,
+					hints: opts.hints,
+					signal: opts.signal,
+					onUpdate: opts.onUpdate,
+				});
 			}
 			// Already started: fall through to status-style guidance.
 			return {
@@ -658,11 +677,22 @@ export async function startWorkflow(opts: {
 	if (!opts.task?.trim()) {
 		return {
 			ok: false,
-			error: "workflow_start requires a non-empty task when creating a new run (pass task, or attach to an existing run via run_id).",
+			error:
+				"workflow_start requires a non-empty task when creating a new run (pass task, or attach to an existing run via run_id).",
 		};
 	}
-	const { runDir, state } = await createRun(opts.cwd, opts.config, opts.task ?? "", opts.runId, { launchMode: "inline" });
-	return runPlannerForRun({ config: opts.config, cwd: opts.cwd, runDir, state, hints: opts.hints, signal: opts.signal, onUpdate: opts.onUpdate });
+	const { runDir, state } = await createRun(opts.cwd, opts.config, opts.task ?? "", opts.runId, {
+		launchMode: "inline",
+	});
+	return runPlannerForRun({
+		config: opts.config,
+		cwd: opts.cwd,
+		runDir,
+		state,
+		hints: opts.hints,
+		signal: opts.signal,
+		onUpdate: opts.onUpdate,
+	});
 }
 
 export interface RevisePlanResult {
@@ -719,7 +749,12 @@ export async function revisePlan(opts: {
 		previousPlanMarkdown: previousPlan,
 		hasConversation: Boolean(conversationId),
 	});
-	await recordHistory(runDir, state, "planner_revision_started", `plan v${revision} (feedback: ${opts.feedback.slice(0, 200)})`);
+	await recordHistory(
+		runDir,
+		state,
+		"planner_revision_started",
+		`plan v${revision} (feedback: ${opts.feedback.slice(0, 200)})`,
+	);
 	// FIX: transition to "planning" while the revision runs (was left stuck in
 	// awaiting_plan_approval, hiding the active step from viewers/recovery).
 	const previousPhase = state.phase;
@@ -767,14 +802,26 @@ export async function revisePlan(opts: {
 	});
 	const fresh = await loadState(runDir).catch(() => state);
 	if (fresh.phase === "aborted") {
-		return { ok: false, runDir, state: fresh, error: "run was aborted while revising the plan", nextHint: nextHint(fresh, opts.config) };
+		return {
+			ok: false,
+			runDir,
+			state: fresh,
+			error: "run was aborted while revising the plan",
+			nextHint: nextHint(fresh, opts.config),
+		};
 	}
 	if (!result.ok) {
 		fresh.phase = previousPhase;
 		fresh.activeStep = null;
 		await recordHistory(runDir, fresh, "planner_revision_failed", result.error);
 		await saveStateUnlessAborted(runDir, fresh);
-		return { ok: false, runDir, state: fresh, error: result.error ?? "planner revision failed", nextHint: nextHint(fresh, opts.config) };
+		return {
+			ok: false,
+			runDir,
+			state: fresh,
+			error: result.error ?? "planner revision failed",
+			nextHint: nextHint(fresh, opts.config),
+		};
 	}
 	const { markdown, structured } = planTextFromResult(result);
 	await writeFile(resolve(planDir, "plan.json"), JSON.stringify(structured ?? { raw: result.text }, null, 2), "utf8");
@@ -805,7 +852,7 @@ export function doneNextHint(state: RunState, config: WorkflowConfig): string {
 	if (config?.workspace?.autoFinalize === false) {
 		return `Auditor approved. Automatic finalization is disabled (workspace.autoFinalize=false). Report the outcome, files changed, tests and audit summary to the user.`;
 	}
-	if (!ws || ws.isolated !== true || !ws.worktreePath) {
+	if (ws?.isolated !== true || !ws.worktreePath) {
 		const reason = ws?.reason;
 		if (reason === "not_a_git_repo") {
 			return `Auditor approved. The working directory is not a git repository, so there is nothing to commit, push, or open a PR for. Report the final outcome (files changed, tests, audit summary) to the user.`;
@@ -945,7 +992,13 @@ export async function implementWorkflow(opts: {
 	// Integrity checks BEFORE incrementing counters (a failed check must not leak).
 	const specPath = resolve(runDir, "spec.md");
 	if (!existsSync(specPath)) {
-		return { ok: false, runDir, state, error: "spec.md not found; approve the plan first.", nextHint: nextHint(state, opts.config) };
+		return {
+			ok: false,
+			runDir,
+			state,
+			error: "spec.md not found; approve the plan first.",
+			nextHint: nextHint(state, opts.config),
+		};
 	}
 	const hashError = await verifySpecHash(runDir);
 	if (hashError) {
@@ -989,7 +1042,12 @@ export async function implementWorkflow(opts: {
 	state.workerCycles = cycle;
 	if (cycle > 1) state.workerRestarts = cycle - 1;
 	state.phase = "implementing";
-	await recordHistory(runDir, state, "worker_started", `worker cycle ${cycle}${opts.feedback ? " (with feedback)" : ""}`);
+	await recordHistory(
+		runDir,
+		state,
+		"worker_started",
+		`worker cycle ${cycle}${opts.feedback ? " (with feedback)" : ""}`,
+	);
 	await saveStateUnlessAborted(runDir, state);
 
 	const workerDir = resolve(runDir, "workers", `cycle-${cycle}`);
@@ -1079,7 +1137,8 @@ export async function implementWorkflow(opts: {
 			baseCommit,
 			workspace: state.workspace,
 			summary: workerSummary || result.error || "(worker produced no summary)",
-			focus: "Worker did not call request_review itself; this fallback review checks the implementation against the approved spec.",
+			focus:
+				"Worker did not call request_review itself; this fallback review checks the implementation against the approved spec.",
 			maxReviews,
 			signal: opts.signal,
 			onUpdate: opts.onUpdate,
@@ -1091,12 +1150,7 @@ export async function implementWorkflow(opts: {
 		// state left state.history missing the fallback_review event (the later
 		// `fresh` reload/save would never see it).
 		const histState = await loadState(runDir).catch(() => preFallback);
-		await recordHistory(
-			runDir,
-			histState,
-			"fallback_review",
-			`worker cycle ${cycle}: ${fallback.verdict}`,
-		);
+		await recordHistory(runDir, histState, "fallback_review", `worker cycle ${cycle}: ${fallback.verdict}`);
 		await saveStateUnlessAborted(runDir, histState);
 	}
 
@@ -1190,7 +1244,8 @@ export function normalizeAuditResult(structured: unknown, rawText: string): Audi
 	}
 	const text = (rawText ?? "").trim();
 	const matches = [...text.matchAll(/^\s*VERDICT\s*[:=]\s*(APPROVE|REJECT)\b/gim)];
-	const verdict = matches.length > 0 ? (matches[matches.length - 1][1].toUpperCase() as "APPROVE" | "REJECT") : "REJECT";
+	const verdict =
+		matches.length > 0 ? (matches[matches.length - 1][1].toUpperCase() as "APPROVE" | "REJECT") : "REJECT";
 	return {
 		verdict,
 		summary: text.slice(0, 2000) || "(auditor returned no structured output)",
@@ -1198,7 +1253,10 @@ export function normalizeAuditResult(structured: unknown, rawText: string): Audi
 		quality_issues: [],
 		required_changes:
 			verdict === "REJECT"
-				? [text.slice(0, 1500) || "Auditor rejected without details; no explicit VERDICT marker was found, so the audit defaults to REJECT."]
+				? [
+						text.slice(0, 1500) ||
+							"Auditor rejected without details; no explicit VERDICT marker was found, so the audit defaults to REJECT.",
+					]
 				: [],
 	};
 }
@@ -1332,7 +1390,13 @@ export async function auditWorkflow(opts: {
 
 	const fresh = await loadState(runDir).catch(() => state);
 	if (fresh.phase === "aborted") {
-		return { ok: false, runDir, state: fresh, error: "run was aborted while the auditor was running", nextHint: nextHint(fresh, opts.config) };
+		return {
+			ok: false,
+			runDir,
+			state: fresh,
+			error: "run was aborted while the auditor was running",
+			nextHint: nextHint(fresh, opts.config),
+		};
 	}
 
 	if (!result.ok) {
@@ -1432,15 +1496,21 @@ export async function workflowStatus(opts: {
 	if (divergence) lines.push(divergence);
 	if (state.orchestrator?.tmuxSession) {
 		const orch = state.orchestrator;
-		lines.push(`Orchestrator: ${orch.tmuxSession} (attach: ${formatAttachCommand(orch.tmuxSession, opts.config)}; pid ${orch.pid}${orch.resumedCount ? `, resumed ${orch.resumedCount}x` : ""})`);
+		lines.push(
+			`Orchestrator: ${orch.tmuxSession} (attach: ${formatAttachCommand(orch.tmuxSession, opts.config)}; pid ${orch.pid}${orch.resumedCount ? `, resumed ${orch.resumedCount}x` : ""})`,
+		);
 	} else if (state.orchestrator?.launchMode === "inline") {
 		lines.push(`Orchestrator: inline in the launching pi session (pid ${state.orchestrator.pid ?? "?"})`);
 	}
 	if (state.activeStep) {
-		lines.push(`Active step: ${state.activeStep.roleName} ${state.activeStep.stepId} (window ${state.activeStep.tmuxWindow ?? "?"}, deadline ${state.activeStep.deadlineAt})`);
+		lines.push(
+			`Active step: ${state.activeStep.roleName} ${state.activeStep.stepId} (window ${state.activeStep.tmuxWindow ?? "?"}, deadline ${state.activeStep.deadlineAt})`,
+		);
 	}
 	if (opts.config.tmux.enabled) {
-		lines.push(`tmux session: ${state.tmuxSession} (attach with: ${formatAttachCommand(state.tmuxSession, opts.config)})`);
+		lines.push(
+			`tmux session: ${state.tmuxSession} (attach with: ${formatAttachCommand(state.tmuxSession, opts.config)})`,
+		);
 	}
 	try {
 		const res = tmuxRun(opts.config, ["list-windows", "-t", `=${state.tmuxSession}`, "-F", "  #{window_name}"]);
@@ -1481,13 +1551,19 @@ export async function abortWorkflow(opts: {
 	} catch (error) {
 		return { ok: false, error: error instanceof Error ? error.message : String(error) };
 	}
-	const result = await abortRunOnDisk({
+	const result = (await abortRunOnDisk({
 		config: opts.config,
 		runDir,
 		killTmux: opts.killTmux !== false,
 		killOrchestrator: opts.killOrchestrator === true,
 		removeWorktree: opts.removeWorktree,
-	}) as { ok: boolean; error?: string; state?: RunState; killed?: AbortResult["killed"]; worktree?: AbortResult["worktree"] };
+	})) as {
+		ok: boolean;
+		error?: string;
+		state?: RunState;
+		killed?: AbortResult["killed"];
+		worktree?: AbortResult["worktree"];
+	};
 	if (!result.ok) return { ok: false, error: result.error };
 	return { ok: true, runDir, state: result.state, killed: result.killed, worktree: result.worktree };
 }
@@ -1498,7 +1574,14 @@ export async function recoverWorkflow(opts: {
 	cwd: string;
 	runId?: string;
 	forceKillStep?: boolean;
-}): Promise<{ ok: boolean; runDir?: string; state?: RunState; error?: string; recoveredFrom?: string; phase?: string }> {
+}): Promise<{
+	ok: boolean;
+	runDir?: string;
+	state?: RunState;
+	error?: string;
+	recoveredFrom?: string;
+	phase?: string;
+}> {
 	let runDir: string;
 	try {
 		runDir = await resolveRunDir(opts.cwd, opts.config, opts.runId);
@@ -1540,4 +1623,4 @@ export async function resumeWorkflowOrchestrator(opts: {
 	return { ok: true, runDir, ...result };
 }
 
-export { killTmuxSession, isProcessAlive };
+export { isProcessAlive, killTmuxSession };

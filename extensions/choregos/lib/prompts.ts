@@ -6,7 +6,8 @@ export const PLANNER_SCHEMA: Record<string, unknown> = {
 		goal: { type: "string", description: "One-paragraph summary of what the user wants and why." },
 		context: {
 			type: "string",
-			description: "What you learned by researching the codebase: relevant files, architecture, constraints, existing conventions/tests.",
+			description:
+				"What you learned by researching the codebase: relevant files, architecture, constraints, existing conventions/tests.",
 		},
 		spec: {
 			type: "string",
@@ -27,7 +28,8 @@ export const PLANNER_SCHEMA: Record<string, unknown> = {
 		},
 		testing_scenarios: {
 			type: "array",
-			description: "Concrete, verifiable acceptance scenarios that will be used to review and audit the implementation.",
+			description:
+				"Concrete, verifiable acceptance scenarios that will be used to review and audit the implementation.",
 			items: {
 				type: "object",
 				required: ["name", "steps", "expected"],
@@ -156,7 +158,7 @@ export function renderPlanMarkdown(rawOrStructured: unknown, rawText = ""): stri
 	if (s.open_questions?.length) {
 		lines.push("", "## Open Questions", ...s.open_questions.map((q) => `- ${q}`));
 	}
-	return lines.join("\n").trim() + "\n";
+	return `${lines.join("\n").trim()}\n`;
 }
 
 export function buildWorkerSystemPrompt(maxReviews: number): string {
@@ -164,10 +166,11 @@ export function buildWorkerSystemPrompt(maxReviews: number): string {
 
 - Implement the approved specification in the working directory using your tools (read, write, edit, bash, grep, find, ls).
 - Follow the spec and testing scenarios exactly. Do not ask the user questions; if something is ambiguous, follow the spec's stated behaviour and note the assumption in your summary.
-- Run relevant tests/builds/typechecks yourself before requesting review.
-- Before you finish, you MUST call the \`request_review\` tool at least once, with a concise summary of the changes plus the tests you ran. A separate fresh-context reviewer will examine your work against the approved spec.
+- Discover the repository's configured local verification commands — tests, lint, format-check, type-check and build — from its own project configuration (package.json scripts, Makefile, Justfile, pyproject.toml, Cargo.toml, CI definitions or equivalent), then run them yourself and fix every failure before requesting review.
+- Before you finish, you MUST call the \`request_review\` tool at least once, with a concise summary of the changes plus the verification commands you ran and their outcomes. A separate fresh-context reviewer will examine your work against the approved spec.
 - If \`request_review\` returns VERDICT: REJECT, address the reported issues and call \`request_review\` again. You have a budget of at most ${maxReviews} review requests in total; the tool will tell you when the budget is exhausted.
-- When the reviewer approves, or the review budget is exhausted, finish with a concise final response: what changed, files changed, tests run/results, and review outcome including any unresolved issues.
+- Re-run the repository's verification commands after every REJECT and report the updated results.
+- When the reviewer approves, or the review budget is exhausted, finish with a concise final response: what changed, files changed, verification commands run/results, and review outcome including any unresolved issues.
 - Do not modify the approved spec file and do not ask for human input.`;
 }
 
@@ -184,7 +187,10 @@ export interface PromptWorkspace {
 }
 
 /** Shared workspace-isolation block for worker/reviewer/auditor prompts. */
-export function renderWorkspaceBlock(workspace?: PromptWorkspace | null, role: "worker" | "observer" = "worker"): string {
+export function renderWorkspaceBlock(
+	workspace?: PromptWorkspace | null,
+	role: "worker" | "observer" = "worker",
+): string {
 	const ws = workspace;
 	if (!ws) return "";
 	if (ws.isolated === true && ws.worktreePath) {
@@ -234,14 +240,16 @@ ${opts.spec.trim()}
 ${feedbackBlock}
 ## Your job
 
-Implement the approved specification in the working directory. Satisfy every requirement and testing scenario in the spec. Run the relevant tests/builds/checks.
+Implement the approved specification in the working directory. Satisfy every requirement and testing scenario in the spec.
+
+Before considering the work done, discover and run this repository's own configured verification commands (tests, lint, format-check, type-check, build) — find them in the project configuration (package.json scripts, Makefile, Justfile, pyproject.toml, Cargo.toml, CI definitions or equivalent) — and fix any failures they report.
 
 When you believe the implementation is complete:
 1. Call the \`request_review\` tool with:
-   - \`summary\`: concise description of what you changed, files changed, and tests run/results.
+   - \`summary\`: concise description of what you changed, files changed, and the verification commands you ran with their outcomes.
    - \`focus\`: optional areas the reviewer should scrutinise.
-2. If the reviewer returns VERDICT: REJECT, fix the issues (and any additional problems you notice) and call \`request_review\` again, up to ${opts.maxReviews} review requests total.
-3. Once approved (or the review budget is exhausted), write your final response summarizing: what changed, files changed, tests run/results, and the review verdict / remaining issues.
+2. If the reviewer returns VERDICT: REJECT, fix the issues (and any additional problems you notice), re-run the repository's verification commands, then call \`request_review\` again, up to ${opts.maxReviews} review requests total.
+3. Once approved (or the review budget is exhausted), write your final response summarizing: what changed, files changed, verification commands run/results, and the review verdict / remaining issues.
 
 Do not ask the user questions; do not edit \`spec.md\` or files outside the repository.`;
 }
@@ -250,6 +258,8 @@ export function buildReviewerSystemPrompt(): string {
 	return `You are a fresh-context code reviewer in an orchestrated software workflow. You did NOT implement this change and have no prior conversation context.
 
 Review strictly and independently against the approved specification and testing scenarios provided in the task. Inspect the working directory as needed. You may run read-only commands and tests, but you MUST NOT modify source files.
+
+Independently discover this repository's configured verification commands (tests, lint, format-check, type-check) from its project configuration (package.json scripts, Makefile, Justfile, pyproject.toml, Cargo.toml or equivalent) and re-run them using non-mutating / check-only invocations only. If any of those checks fail, you MUST return VERDICT: REJECT and list the failing command together with its errors in ISSUES.
 
 Final response format (exact markers, at the end of your reply):
 VERDICT: APPROVE or REJECT
@@ -301,8 +311,9 @@ Verify the implementation against the spec and testing scenarios:
 2. Correctness: bugs, missing edge cases, regressions, error handling.
 3. Quality: readability, consistency with existing code conventions, maintainability, security.
 4. Tests: are the required tests present and meaningful?
+5. Local checks: discover this repository's configured lint, format-check, type-check and test commands from its project configuration (package.json scripts, Makefile, Justfile, pyproject.toml, Cargo.toml or equivalent) and re-run them yourself with read-only / check-only invocations — never modify source files. Any failing check is grounds for REJECT (name the command and its errors in ISSUES).
 
-Set VERDICT: APPROVE only if the spec is fully satisfied and quality is acceptable. Otherwise VERDICT: REJECT with concrete issues that must be fixed. End with the exact format:
+Set VERDICT: APPROVE only if the spec is fully satisfied, quality is acceptable, and every configured local check passes. Otherwise VERDICT: REJECT with concrete issues that must be fixed. End with the exact format:
 VERDICT: APPROVE|REJECT
 SUMMARY: <2-4 sentences>
 ISSUES:
@@ -347,7 +358,11 @@ export function parseReviewOutput(text: string): ParsedReview {
 	}
 	if (!summary) {
 		// Use text before the issues/verdict marker, shortened.
-		summary = cleaned.replace(/VERDICT\s*[:=][\s\S]*$/i, "").trim().slice(0, 800) || "(no summary provided)";
+		summary =
+			cleaned
+				.replace(/VERDICT\s*[:=][\s\S]*$/i, "")
+				.trim()
+				.slice(0, 800) || "(no summary provided)";
 	}
 	if (verdict === "REJECT" && issues.length === 0) {
 		issues.push(summary || "Reviewer rejected the implementation without listing specific issues.");
@@ -404,8 +419,9 @@ Inspect the actual repository (read files, run tests/read-only checks; do NOT mo
 2. Correctness and edge cases: bugs, regressions, error handling, security issues.
 3. Code quality: readability, structure, conventions of the repo, maintainability, test quality.
 4. Did the worker actually implement the plan, or are there shortcuts/placeholders/unfinished parts?
+5. Local quality checks: independently discover this repository's configured local checks (tests, lint, format-check, type-check, where configured — from package.json scripts, Makefile, Justfile, pyproject.toml, Cargo.toml or equivalent) and re-run them read-only, without modifying repository files. Treat any failing check as grounds for REJECT with concrete required_changes.
 
-Return APPROVE only if the specification is fully satisfied and quality is acceptable. Otherwise return REJECT with concrete, actionable required_changes. Return the result using the required JSON schema.`;
+Return APPROVE only if the specification is fully satisfied, quality is acceptable, and every configured local check passes. Otherwise return REJECT with concrete, actionable required_changes. Return the result using the required JSON schema.`;
 }
 
 export interface AuditStructured {
@@ -435,5 +451,5 @@ export function renderAuditMarkdown(structured: AuditStructured | undefined, raw
 	if (structured.required_changes?.length) {
 		lines.push("", "## Required changes", ...structured.required_changes.map((x) => `- ${x}`));
 	}
-	return lines.join("\n").trim() + "\n";
+	return `${lines.join("\n").trim()}\n`;
 }

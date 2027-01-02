@@ -17,13 +17,14 @@
  * binary overrides are only ever accepted from the global config).
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { loadConfig, type WorkflowConfig } from "./lib/config.js";
+import { loadState, saveState } from "./lib/state.js";
 import { formatAttachCommand, tmuxRun } from "./lib/tmux.mjs";
 import {
 	abortWorkflow,
@@ -40,7 +41,6 @@ import {
 	startWorkflow,
 	workflowStatus,
 } from "./lib/workflow.js";
-import { loadState, saveState } from "./lib/state.js";
 
 const MAX_TOOL_OUTPUT_CHARS = 28_000;
 
@@ -79,7 +79,9 @@ function openBrowserUrl(url: string): void {
 	}
 }
 
-function formatReviewList(reviews: { reviewNumber: number; verdict: string; summary: string; issues: string[]; ok?: boolean }[]): string {
+function formatReviewList(
+	reviews: { reviewNumber: number; verdict: string; summary: string; issues: string[]; ok?: boolean }[],
+): string {
 	if (!reviews.length) return "(no reviews)";
 	return reviews
 		.map(
@@ -107,14 +109,14 @@ function registerWorkerRole(pi: ExtensionAPI): void {
 			summary: Type.String({
 				description: "Concise summary of what you changed, files changed, and tests run/results.",
 			}),
-			focus: Type.Optional(
-				Type.String({ description: "Optional areas the reviewer should scrutinise." }),
-			),
+			focus: Type.Optional(Type.String({ description: "Optional areas the reviewer should scrutinise." })),
 		}),
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const runDir = process.env.PI_WORKFLOW_RUN_DIR;
 			if (!runDir) {
-				throw new Error("request_review can only be used inside a workflow worker session (PI_WORKFLOW_RUN_DIR not set).");
+				throw new Error(
+					"request_review can only be used inside a workflow worker session (PI_WORKFLOW_RUN_DIR not set).",
+				);
 			}
 			const cycle = Number.parseInt(process.env.PI_WORKFLOW_WORKER_CYCLE || "1", 10) || 1;
 			const tmuxSession = process.env.PI_WORKFLOW_TMUX_SESSION || undefined;
@@ -177,7 +179,7 @@ function registerWorkerRole(pi: ExtensionAPI): void {
 			} else {
 				nextInstruction =
 					reviewNumber < maxReviews
-						? `Fix the issues above (and anything else you notice), re-run tests, then call request_review again (${reviewNumber}/${maxReviews} used).`
+						? `Fix the issues above (and anything else you notice), re-run tests and the repository's local lint/format/type checks, then call request_review again (${reviewNumber}/${maxReviews} used).`
 						: `This was the last review (${reviewNumber}/${maxReviews}). Fix what you can, then finish with a final summary that lists the remaining unresolved issues.`;
 			}
 			const text = `Reviewer round ${reviewNumber}/${maxReviews}: VERDICT: ${result.verdict}
@@ -203,7 +205,9 @@ ${nextInstruction}`;
 }
 
 function registerOrchestratorRole(pi: ExtensionAPI): void {
-	const runIdParam = Type.Optional(Type.String({ description: "Workflow run ID. Defaults to the current/latest run." }));
+	const runIdParam = Type.Optional(
+		Type.String({ description: "Workflow run ID. Defaults to the current/latest run." }),
+	);
 
 	// Session-bound run: explicit param > PI_WORKFLOW_RUN_ID (detached orchestrator)
 	// > session branch entry > <project>/current fallback. Prevents concurrent
@@ -231,7 +235,13 @@ function registerOrchestratorRole(pi: ExtensionAPI): void {
 					// the session's ACTIVE window would record wrong window/pane IDs.
 					const { config: orchConfig } = await loadConfig(ctx.cwd, false);
 					const ownPane = /^%\d+$/.test(process.env.TMUX_PANE ?? "") ? process.env.TMUX_PANE : undefined;
-					const res = tmuxRun(orchConfig, ["list-panes", "-t", ownPane ?? `=${orchSession}`, "-F", "#{window_id}\t#{pane_id}"]);
+					const res = tmuxRun(orchConfig, [
+						"list-panes",
+						"-t",
+						ownPane ?? `=${orchSession}`,
+						"-F",
+						"#{window_id}\t#{pane_id}",
+					]);
 					if (res.status === 0) {
 						const lines = (res.stdout ?? "").split("\n").filter((l) => l.trim());
 						const line = ownPane ? lines.find((l) => l.split("\t")[1] === ownPane) : lines[0];
@@ -257,7 +267,10 @@ function registerOrchestratorRole(pi: ExtensionAPI): void {
 		// Launcher/inline session: restore the bound run from this session's branch.
 		try {
 			for (const entry of ctx.sessionManager.getEntries()) {
-				if ((entry as { type?: string }).type === "custom" && (entry as { customType?: string }).customType === "choregos:run") {
+				if (
+					(entry as { type?: string }).type === "custom" &&
+					(entry as { customType?: string }).customType === "choregos:run"
+				) {
 					const data = (entry as { data?: { runId?: string } }).data;
 					if (data?.runId) sessionRunId = data.runId;
 				}
@@ -280,15 +293,25 @@ function registerOrchestratorRole(pi: ExtensionAPI): void {
 			"Call workflow_revise_plan when the user gives feedback on the plan, and workflow_approve_plan only after the user explicitly approves.",
 		],
 		parameters: Type.Object({
-			task: Type.Optional(Type.String({ description: "The user's task, in full, to plan and implement. Required for new runs; optional when attaching to a pre-created run via run_id." })),
+			task: Type.Optional(
+				Type.String({
+					description:
+						"The user's task, in full, to plan and implement. Required for new runs; optional when attaching to a pre-created run via run_id.",
+				}),
+			),
 			hints: Type.Optional(
 				Type.String({ description: "Optional extra hints/constraints, for example repo paths or preferred approach." }),
 			),
 			run_id: runIdParam,
 			mode: Type.Optional(
-				Type.String({ description: "Execution mode: \"detached\" (default; orchestrator runs in its own tmux session orch-<runId>) or \"inline\" (runs in this session)." }),
+				Type.String({
+					description:
+						'Execution mode: "detached" (default; orchestrator runs in its own tmux session orch-<runId>) or "inline" (runs in this session).',
+				}),
 			),
-			orchestrator_model: Type.Optional(Type.String({ description: "Optional pi model for the detached orchestrator session." })),
+			orchestrator_model: Type.Optional(
+				Type.String({ description: "Optional pi model for the detached orchestrator session." }),
+			),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
@@ -527,9 +550,10 @@ NEXT STEP: Present the revised plan to the user and ask whether it's approved (�
 			});
 			const workspace = result.workspace ?? result.state?.workspace ?? null;
 			const workspaceLine = formatWorkspaceLine(workspace);
-			const divergenceNote = workspace?.isolated && (workspace.mainBranchDiverged || workspace.dirtyMain)
-				? `\n⚠️ Main checkout differs from the run base${workspace.mainHeadBranch ? ` (on \`${workspace.mainHeadBranch}\`)` : ""}${workspace.dirtyMain ? "; it also has uncommitted changes" : ""}. The worktree starts from \`${workspace.baseRef ?? workspace.defaultBranch}\`; pass base_branch to workflow_implement if this run must build on the user's current branch.`
-				: "";
+			const divergenceNote =
+				workspace?.isolated && (workspace.mainBranchDiverged || workspace.dirtyMain)
+					? `\n⚠️ Main checkout differs from the run base${workspace.mainHeadBranch ? ` (on \`${workspace.mainHeadBranch}\`)` : ""}${workspace.dirtyMain ? "; it also has uncommitted changes" : ""}. The worktree starts from \`${workspace.baseRef ?? workspace.defaultBranch}\`; pass base_branch to workflow_implement if this run must build on the user's current branch.`
+					: "";
 			const details = {
 				ok: result.ok,
 				blocked: result.blocked ?? false,
@@ -637,7 +661,9 @@ NEXT: Call workflow_audit to have the auditor independently verify spec complian
 			const required = (result.requiredChanges ?? []).map((r) => `- ${r}`).join("\n");
 			let nextStep: string;
 			if (result.verdict === "APPROVE") {
-				nextStep = result.nextHint ?? `Auditor APPROVED the implementation. Report the final outcome (what changed, tests, audit summary) to the user.`;
+				nextStep =
+					result.nextHint ??
+					`Auditor APPROVED the implementation. Report the final outcome (what changed, tests, audit summary) to the user.`;
 			} else if (result.blocked) {
 				nextStep = `${result.message ?? "Audit loop limit reached."}\nAsk the user how to proceed (e.g. accept as-is, adjust scope, or start a new run). Do NOT call workflow_implement or workflow_audit again unless the user explicitly asks.`;
 			} else {
@@ -687,7 +713,9 @@ ${nextStep}`;
 		parameters: Type.Object({
 			run_id: runIdParam,
 			keep_tmux: Type.Optional(Type.Boolean({ description: "Keep the subagent tmux session alive for inspection." })),
-			kill_orchestrator: Type.Optional(Type.Boolean({ description: "Also kill the detached orchestrator tmux session (orch-<runId>)." })),
+			kill_orchestrator: Type.Optional(
+				Type.Boolean({ description: "Also kill the detached orchestrator tmux session (orch-<runId>)." }),
+			),
 			remove_worktree: Type.Optional(
 				Type.Boolean({
 					description:
@@ -704,18 +732,18 @@ ${nextStep}`;
 				runId: resolveRunId(params.run_id),
 				killTmux: !params.keep_tmux,
 				killOrchestrator: params.kill_orchestrator === true,
-				removeWorktree:
-					params.remove_worktree === undefined ? undefined : params.remove_worktree === true,
+				removeWorktree: params.remove_worktree === undefined ? undefined : params.remove_worktree === true,
 			});
-			const worktreeNote = !result.ok || !result.worktree
-				? ""
-				: result.worktree.reason === "no_worktree"
-					? ""  // No worktree existed; don't report anything.
-				: result.worktree.error
-					? ` Worktree kept (removal failed: ${result.worktree.error}).`
-					: result.worktree.removed
-						? ` Run worktree removed (feature branch ref kept).`
-						: " Worktree kept on disk.";
+			const worktreeNote =
+				!result.ok || !result.worktree
+					? ""
+					: result.worktree.reason === "no_worktree"
+						? "" // No worktree existed; don't report anything.
+						: result.worktree.error
+							? ` Worktree kept (removal failed: ${result.worktree.error}).`
+							: result.worktree.removed
+								? ` Run worktree removed (feature branch ref kept).`
+								: " Worktree kept on disk.";
 			return {
 				content: [
 					{
@@ -725,7 +753,12 @@ ${nextStep}`;
 							: `workflow_abort failed: ${result.error}`,
 					},
 				],
-				details: { ok: result.ok, runId: result.state?.runId, phase: result.state?.phase, ...(result.worktree ? { worktree: result.worktree } : {}) },
+				details: {
+					ok: result.ok,
+					runId: result.state?.runId,
+					phase: result.state?.phase,
+					...(result.worktree ? { worktree: result.worktree } : {}),
+				},
 			};
 		},
 	});
@@ -741,7 +774,11 @@ ${nextStep}`;
 		],
 		parameters: Type.Object({
 			run_id: runIdParam,
-			force_kill_step: Type.Optional(Type.Boolean({ description: "Terminate a still-running step (process group + tmux window) before recovering." })),
+			force_kill_step: Type.Optional(
+				Type.Boolean({
+					description: "Terminate a still-running step (process group + tmux window) before recovering.",
+				}),
+			),
 		}),
 		executionMode: "sequential",
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -770,12 +807,20 @@ ${nextStep}`;
 		name: "workflow_resume",
 		label: "Workflow Resume",
 		description:
-			"Resume the detached orchestrator for a run after it died or became unreachable. mode=\"resume\" reopens the exact prior pi conversation; mode=\"fresh\" starts a clean conversation anchored on persisted run artifacts. Optionally recovers a stalled step first.",
+			'Resume the detached orchestrator for a run after it died or became unreachable. mode="resume" reopens the exact prior pi conversation; mode="fresh" starts a clean conversation anchored on persisted run artifacts. Optionally recovers a stalled step first.',
 		promptSnippet: "Resume a dead detached orchestrator (resume or fresh conversation)",
 		parameters: Type.Object({
 			run_id: runIdParam,
-			mode: Type.Optional(Type.String({ description: "\"resume\" (default, reuses the prior pi session) or \"fresh\" (clean conversation)." })),
-			recover_step: Type.Optional(Type.Boolean({ description: "Also recover a stalled active step (planning/implementing/auditing) before resuming." })),
+			mode: Type.Optional(
+				Type.String({
+					description: '"resume" (default, reuses the prior pi session) or "fresh" (clean conversation).',
+				}),
+			),
+			recover_step: Type.Optional(
+				Type.Boolean({
+					description: "Also recover a stalled active step (planning/implementing/auditing) before resuming.",
+				}),
+			),
 			force_restart: Type.Optional(Type.Boolean({ description: "Restart even if an orchestrator appears alive." })),
 		}),
 		executionMode: "sequential",
@@ -853,7 +898,9 @@ ${nextStep}`;
 			}
 			if (sub === "status") {
 				ctx.ui.notify(
-					status.running ? `Theatron running at ${status.url} (pid ${status.pid}).` : "Theatron is not running. Use /workflow-ui open to start it.",
+					status.running
+						? `Theatron running at ${status.url} (pid ${status.pid}).`
+						: "Theatron is not running. Use /workflow-ui open to start it.",
 					"info",
 				);
 				return;
@@ -878,7 +925,10 @@ ${nextStep}`;
 				env: { ...process.env, WF_UI_CHILD: "1" },
 			});
 			child.unref();
-			ctx.ui.notify(`Starting Theatron in background… (url/config via \`choregos ui --status\`; stop with /workflow-ui stop)`, "info");
+			ctx.ui.notify(
+				`Starting Theatron in background… (url/config via \`choregos ui --status\`; stop with /workflow-ui stop)`,
+				"info",
+			);
 		},
 	});
 }

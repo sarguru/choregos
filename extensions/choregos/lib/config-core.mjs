@@ -155,7 +155,13 @@ function endsWithSlash(value) {
 }
 
 function isUnsafeRef(value) {
-	return value.includes("..") || value.includes("//") || startsWithSlash(value) || endsWithSlash(value) || value.endsWith(".");
+	return (
+		value.includes("..") ||
+		value.includes("//") ||
+		startsWithSlash(value) ||
+		endsWithSlash(value) ||
+		value.endsWith(".")
+	);
 }
 
 /** Validate a relative repo-local worktrees dir (rejects .. / . / .git paths). */
@@ -254,7 +260,9 @@ export function validateConfig(config, warnings = []) {
 		// The detached orchestrator ALWAYS launches the pi CLI (interactive tmux
 		// session); "agy" is a headless subagent kind and cannot drive the workflow.
 		if (name === "orchestrator" && role.kind !== "pi") {
-			warnings.push(`workflow config: roles.orchestrator always runs the pi CLI; kind "${role.kind}" is not supported, using "pi".`);
+			warnings.push(
+				`workflow config: roles.orchestrator always runs the pi CLI; kind "${role.kind}" is not supported, using "pi".`,
+			);
 			role.kind = "pi";
 		}
 		if (typeof role.model !== "string" || !role.model.trim()) {
@@ -285,7 +293,9 @@ export function validateConfig(config, warnings = []) {
 			continue;
 		}
 		if (!Number.isInteger(value) || value < 1) {
-			warnings.push(`workflow config: limits.${key} must be an integer >= 1 (got ${value}); using default ${defaults.limits[key]}.`);
+			warnings.push(
+				`workflow config: limits.${key} must be an integer >= 1 (got ${value}); using default ${defaults.limits[key]}.`,
+			);
 			config.limits[key] = defaults.limits[key];
 		}
 	}
@@ -311,7 +321,9 @@ export function validateConfig(config, warnings = []) {
 
 	config.workflow ??= { ...defaults.workflow };
 	if (config.workflow.defaultMode !== "detached" && config.workflow.defaultMode !== "inline") {
-		warnings.push(`workflow config: workflow.defaultMode must be "detached" or "inline" (got ${config.workflow.defaultMode}); using "detached".`);
+		warnings.push(
+			`workflow config: workflow.defaultMode must be "detached" or "inline" (got ${config.workflow.defaultMode}); using "detached".`,
+		);
 		config.workflow.defaultMode = defaults.workflow.defaultMode;
 	}
 
@@ -321,7 +333,9 @@ export function validateConfig(config, warnings = []) {
 	// directly with a malformed value) is replaced wholesale by the defaults.
 	if (!isPlainObject(config.workspace)) {
 		if (config.workspace !== undefined) {
-			warnings.push(`workflow config: workspace must be an object (got ${JSON.stringify(config.workspace)}); using defaults.`);
+			warnings.push(
+				`workflow config: workspace must be an object (got ${JSON.stringify(config.workspace)}); using defaults.`,
+			);
 		}
 		config.workspace = { ...wsDefaults };
 	} else {
@@ -330,19 +344,26 @@ export function validateConfig(config, warnings = []) {
 		}
 	}
 	if (config.workspace.mode !== "worktree" && config.workspace.mode !== "inplace") {
-		warnings.push(`workflow config: workspace.mode must be "worktree" or "inplace" (got ${JSON.stringify(config.workspace.mode)}); using "${wsDefaults.mode}".`);
+		warnings.push(
+			`workflow config: workspace.mode must be "worktree" or "inplace" (got ${JSON.stringify(config.workspace.mode)}); using "${wsDefaults.mode}".`,
+		);
 		config.workspace.mode = wsDefaults.mode;
 	}
 	{
 		const raw = config.workspace.worktreesDir;
 		if (typeof raw !== "string" || !raw.trim()) {
-			if (raw !== undefined) warnings.push(`workflow config: workspace.worktreesDir must be a non-empty string (got ${JSON.stringify(raw)}); using "${wsDefaults.worktreesDir}".`);
+			if (raw !== undefined)
+				warnings.push(
+					`workflow config: workspace.worktreesDir must be a non-empty string (got ${JSON.stringify(raw)}); using "${wsDefaults.worktreesDir}".`,
+				);
 			config.workspace.worktreesDir = wsDefaults.worktreesDir;
 		} else if (raw.startsWith("/") || raw.startsWith("~")) {
 			// Absolute/`~` roots are allowed but must not be the filesystem root
 			// (normalized, so "//", "/./", or "~//" cannot sneak past the check).
 			if (resolve(expandHome(raw)) === "/") {
-				warnings.push(`workflow config: workspace.worktreesDir must not be the filesystem root (got ${JSON.stringify(raw)}); using "${wsDefaults.worktreesDir}".`);
+				warnings.push(
+					`workflow config: workspace.worktreesDir must not be the filesystem root (got ${JSON.stringify(raw)}); using "${wsDefaults.worktreesDir}".`,
+				);
 				config.workspace.worktreesDir = wsDefaults.worktreesDir;
 			}
 		} else if (!validateRelativeWorktreesDir(raw)) {
@@ -356,7 +377,9 @@ export function validateConfig(config, warnings = []) {
 		const raw = config.workspace.branchPrefix;
 		if (typeof raw !== "string" || !BRANCH_PREFIX_RE.test(raw) || isUnsafeRef(raw) || raw.endsWith(".lock")) {
 			if (raw !== undefined) {
-				warnings.push(`workflow config: workspace.branchPrefix must be a safe git ref prefix matching ${BRANCH_PREFIX_RE} (max 40 chars) with no "..", "//", leading/trailing "/" or ".", and not ending in ".lock" (got ${JSON.stringify(raw)}); using "${wsDefaults.branchPrefix}".`);
+				warnings.push(
+					`workflow config: workspace.branchPrefix must be a safe git ref prefix matching ${BRANCH_PREFIX_RE} (max 40 chars) with no "..", "//", leading/trailing "/" or ".", and not ending in ".lock" (got ${JSON.stringify(raw)}); using "${wsDefaults.branchPrefix}".`,
+				);
 			}
 			config.workspace.branchPrefix = wsDefaults.branchPrefix;
 		}
@@ -365,7 +388,9 @@ export function validateConfig(config, warnings = []) {
 		const raw = config.workspace.remote;
 		if (typeof raw !== "string" || !REMOTE_RE.test(raw)) {
 			if (raw !== undefined) {
-				warnings.push(`workflow config: workspace.remote must match ${REMOTE_RE} (no leading "-" flag injection) (got ${JSON.stringify(raw)}); using "${wsDefaults.remote}".`);
+				warnings.push(
+					`workflow config: workspace.remote must match ${REMOTE_RE} (no leading "-" flag injection) (got ${JSON.stringify(raw)}); using "${wsDefaults.remote}".`,
+				);
 			}
 			config.workspace.remote = wsDefaults.remote;
 		}
@@ -373,19 +398,25 @@ export function validateConfig(config, warnings = []) {
 	if (config.workspace.defaultBranch !== undefined) {
 		const raw = config.workspace.defaultBranch;
 		if (typeof raw !== "string" || !raw.trim() || !REF_RE.test(raw) || isUnsafeRef(raw) || raw.endsWith(".lock")) {
-			warnings.push(`workflow config: workspace.defaultBranch must be a safe git ref (got ${JSON.stringify(raw)}); ignoring it and auto-detecting instead.`);
+			warnings.push(
+				`workflow config: workspace.defaultBranch must be a safe git ref (got ${JSON.stringify(raw)}); ignoring it and auto-detecting instead.`,
+			);
 			delete config.workspace.defaultBranch;
 		}
 	}
 	if (typeof config.workspace.autoFinalize !== "boolean") {
 		if (config.workspace.autoFinalize !== undefined) {
-			warnings.push(`workflow config: workspace.autoFinalize must be a boolean (got ${JSON.stringify(config.workspace.autoFinalize)}); using ${wsDefaults.autoFinalize}.`);
+			warnings.push(
+				`workflow config: workspace.autoFinalize must be a boolean (got ${JSON.stringify(config.workspace.autoFinalize)}); using ${wsDefaults.autoFinalize}.`,
+			);
 		}
 		config.workspace.autoFinalize = wsDefaults.autoFinalize;
 	}
 	if (config.workspace.cleanupOnAbort !== "never" && config.workspace.cleanupOnAbort !== "force") {
 		if (config.workspace.cleanupOnAbort !== undefined) {
-			warnings.push(`workflow config: workspace.cleanupOnAbort must be "never" or "force" (got ${JSON.stringify(config.workspace.cleanupOnAbort)}); using "${wsDefaults.cleanupOnAbort}".`);
+			warnings.push(
+				`workflow config: workspace.cleanupOnAbort must be "never" or "force" (got ${JSON.stringify(config.workspace.cleanupOnAbort)}); using "${wsDefaults.cleanupOnAbort}".`,
+			);
 		}
 		config.workspace.cleanupOnAbort = wsDefaults.cleanupOnAbort;
 	}
@@ -393,7 +424,9 @@ export function validateConfig(config, warnings = []) {
 	config.viewer ??= { ...defaults.viewer };
 	const viewerDefaults = defaults.viewer;
 	if (!Number.isInteger(config.viewer.port) || config.viewer.port < 1 || config.viewer.port > 65535) {
-		warnings.push(`workflow config: viewer.port must be an integer 1..65535 (got ${config.viewer.port}); using ${viewerDefaults.port}.`);
+		warnings.push(
+			`workflow config: viewer.port must be an integer 1..65535 (got ${config.viewer.port}); using ${viewerDefaults.port}.`,
+		);
 		config.viewer.port = viewerDefaults.port;
 	}
 	if (!isFiniteNumber(config.viewer.stallThresholdSeconds) || config.viewer.stallThresholdSeconds < 10) {
@@ -403,7 +436,9 @@ export function validateConfig(config, warnings = []) {
 		config.viewer.stallThresholdSeconds = viewerDefaults.stallThresholdSeconds;
 	}
 	if (!["auto", "terminal", "iterm", "ghostty", "tmux-switch"].includes(config.viewer.terminal)) {
-		warnings.push(`workflow config: viewer.terminal must be auto|terminal|iterm|ghostty|tmux-switch (got ${config.viewer.terminal}); using "auto".`);
+		warnings.push(
+			`workflow config: viewer.terminal must be auto|terminal|iterm|ghostty|tmux-switch (got ${config.viewer.terminal}); using "auto".`,
+		);
 		config.viewer.terminal = viewerDefaults.terminal;
 	}
 	if (typeof config.viewer.host !== "string" || !config.viewer.host.trim()) {

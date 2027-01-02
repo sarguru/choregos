@@ -1,0 +1,52 @@
+#!/bin/sh
+# Opt-in pre-push hook: runs the repository's local check before every push.
+#
+# Install with `npm run hooks:install` (sets core.hooksPath to .githooks), or
+# bypass a single push with `git push --no-verify`. Zero dependencies: nothing
+# is downloaded; an already-installed Biome binary (from this worktree, the main
+# checkout, or PATH) runs `biome check .` directly.
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+# Absolute git-common-dir: in a linked worktree (.choregos/worktrees/<runId>)
+# this is the MAIN checkout's .git, in the main checkout it is just ".git".
+# Its parent directory is therefore the main checkout root, which holds the
+# shared node_modules.
+common_dir=$(git -C "$repo_root" rev-parse --path-format=absolute --git-common-dir)
+main_root=$(dirname "$common_dir")
+
+if [ ! -f "$repo_root/package.json" ]; then
+	echo "pre-push: no package.json at $repo_root; skipping." >&2
+	exit 0
+fi
+
+# Resolve an already-installed Biome binary: this worktree first, then the main
+# checkout (linked .choregos/worktrees/<runId> checkouts have no node_modules of
+# their own), then PATH.
+biome=""
+for candidate in \
+	"$repo_root/node_modules/.bin/biome" \
+	"$main_root/node_modules/.bin/biome"
+do
+	if [ -x "$candidate" ]; then
+		biome=$candidate
+		break
+	fi
+done
+
+if [ -z "$biome" ]; then
+	biome=$(command -v biome 2>/dev/null || true)
+fi
+
+cd "$repo_root"
+
+# With a Biome binary we run it directly (no npm, no scripts); never fall back
+# to `npm run check`, which would just fail with "biome: command not found".
+if [ -n "$biome" ]; then
+	echo "pre-push: running the local check ($biome check .) ..."
+	exec "$biome" check .
+fi
+
+echo "pre-push: Biome is not installed." >&2
+echo "pre-push: run 'npm install' in the repository first (or bypass with 'git push --no-verify')." >&2
+exit 1

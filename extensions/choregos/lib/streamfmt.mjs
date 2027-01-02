@@ -114,7 +114,9 @@ function handleAgyStreamEvent(obj) {
 	switch (obj.event) {
 		case "init": {
 			const init = obj.init ?? {};
-			out(`[agy] init model=${init.model ?? "?"} cwd=${init.cwd ?? "?"} permission_mode=${init.permission_mode ?? "?"}`);
+			out(
+				`[agy] init model=${init.model ?? "?"} cwd=${init.cwd ?? "?"} permission_mode=${init.permission_mode ?? "?"}`,
+			);
 			break;
 		}
 		case "step_update": {
@@ -124,7 +126,8 @@ function handleAgyStreamEvent(obj) {
 			const dur = typeof su.duration_seconds === "number" ? ` ${su.duration_seconds.toFixed(1)}s` : "";
 			let detail = "";
 			if (su.tool_info?.name) detail = ` ${truncate(JSON.stringify(su.tool_info.parameters ?? {}), 160)}`;
-			else if (typeof su.text_delta === "string" && su.text_delta.trim()) detail = ` ${truncate(su.text_delta.trim(), 200)}`;
+			else if (typeof su.text_delta === "string" && su.text_delta.trim())
+				detail = ` ${truncate(su.text_delta.trim(), 200)}`;
 			out(`[agy] ${state} ${label}${dur}${detail}`);
 			break;
 		}

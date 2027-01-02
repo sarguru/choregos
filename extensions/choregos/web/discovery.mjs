@@ -40,7 +40,9 @@ async function mtimeSafe(path) {
 }
 
 function tailLines(text, n = 3) {
-	const lines = String(text ?? "").split("\n").filter((l) => l.trim());
+	const lines = String(text ?? "")
+		.split("\n")
+		.filter((l) => l.trim());
 	return lines.slice(-n);
 }
 
@@ -75,7 +77,7 @@ function dirnameOf(path) {
 }
 
 /** Gather liveness/staleness info for one active step directory. */
-async function inspectStepDir(stepDir, stallThresholdMs) {
+async function inspectStepDir(stepDir) {
 	const stepJson = await readJsonSafe(resolve(stepDir, "step.json"));
 	const exitCodeRaw = await readFile(resolve(stepDir, "exit.code"), "utf8").catch(() => undefined);
 	const pidRaw = await readFile(resolve(stepDir, "step.pid"), "utf8").catch(() => undefined);
@@ -113,7 +115,8 @@ export async function discoverWorkflows(opts = {}) {
 	const cwd = opts.cwd ?? process.cwd();
 	const root = (() => {
 		const raw = config.workflow?.runsDir || "~/.pi/agent/workflow-runs";
-		const expanded = raw === "~" ? process.env.HOME : raw.startsWith("~/") ? resolve(process.env.HOME ?? "", raw.slice(2)) : raw;
+		const expanded =
+			raw === "~" ? process.env.HOME : raw.startsWith("~/") ? resolve(process.env.HOME ?? "", raw.slice(2)) : raw;
 		return expanded.startsWith("/") ? expanded : resolve(cwd, expanded);
 	})();
 	const stallThresholdSeconds = config.viewer?.stallThresholdSeconds ?? 180;
@@ -168,7 +171,11 @@ export async function discoverWorkflows(opts = {}) {
 	const runPrefix = config.tmux?.sessionPrefix ?? "cg";
 	const unlinkedSessions = (inventory.sessions ?? [])
 		.filter((s) => !knownSessions.has(s.name))
-		.filter((s) => s.wfRole || (typeof s.name === "string" && (s.name.startsWith(`${orchPrefix}-`) || s.name.startsWith(`${runPrefix}-`))))
+		.filter(
+			(s) =>
+				s.wfRole ||
+				(typeof s.name === "string" && (s.name.startsWith(`${orchPrefix}-`) || s.name.startsWith(`${runPrefix}-`))),
+		)
 		.map((s) => ({
 			name: s.name,
 			wfRole: s.wfRole,
@@ -179,7 +186,14 @@ export async function discoverWorkflows(opts = {}) {
 		}));
 
 	runs.sort(compareUrgency);
-	return { generatedAt: new Date(now).toISOString(), runsDir: root, tmuxSocket: resolveTmuxSocket(config), tmuxAvailable: Boolean(inventory.available), runs, unlinkedSessions };
+	return {
+		generatedAt: new Date(now).toISOString(),
+		runsDir: root,
+		tmuxSocket: resolveTmuxSocket(config),
+		tmuxAvailable: Boolean(inventory.available),
+		runs,
+		unlinkedSessions,
+	};
 }
 
 async function classifyRun({ config, projectKey, runDir, state, inventory, stallThresholdMs, now }) {
@@ -196,7 +210,11 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 			: undefined;
 		const paneAlive = pane ? !pane.paneDead : false;
 		const pidAlive = isProcessAlive(orch.pid);
-		orchestratorAlive = paneAlive || pidAlive;
+		// A recorded pane that tmux reports as dead is DECISIVE: OS pids get reused
+		// by unrelated processes under load, so a recycled pid must never resurrect
+		// a run whose orchestrator pane is verifiably gone. The pid check remains
+		// the liveness signal when no matching pane exists (e.g. window ids lost).
+		orchestratorAlive = pane ? paneAlive : pidAlive;
 		orchestratorDetail = pane
 			? `pane ${orch.tmuxWindowId} ${paneAlive ? "alive" : "dead"} (pid ${orch.pid}${pidAlive ? " alive" : " dead"})`
 			: `no pane; pid ${orch.pid}${pidAlive ? " alive" : " dead"}`;
@@ -206,14 +224,14 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 	const active = state.activeStep ?? null;
 	let stepInfo = null;
 	if (active) {
-		stepInfo = await inspectStepDir(active.stepDir, stallThresholdMs);
+		stepInfo = await inspectStepDir(active.stepDir);
 		if (!stepInfo.tmuxWindowId && active.tmuxWindowId) stepInfo.tmuxWindowId = active.tmuxWindowId;
 	} else {
 		// Fall back to scanning step dirs for the most recent running step.
 		const stepDirs = await collectStepDirs(runDir);
 		let newest;
 		for (const dir of stepDirs) {
-			const info = await inspectStepDir(dir, stallThresholdMs);
+			const info = await inspectStepDir(dir);
 			if (!newest || (info.latestActivityMs ?? 0) > (newest.latestActivityMs ?? 0)) newest = info;
 		}
 		stepInfo = newest;
@@ -252,10 +270,8 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 	} else if (ACTIVE_PHASES.has(phase)) {
 		const paneMissingOrDead = Boolean(stepInfo?.tmuxWindowId) && (!stepPane || stepPane.paneDead);
 		const paneMissingNoExit = paneMissingOrDead && !stepInfo?.hasExitCode;
-		const idleMs = now - Math.max(
-			Date.parse(stepInfo?.startedAt ?? state.updatedAt ?? "") || 0,
-			stepInfo?.latestActivityMs ?? 0,
-		);
+		const idleMs =
+			now - Math.max(Date.parse(stepInfo?.startedAt ?? state.updatedAt ?? "") || 0, stepInfo?.latestActivityMs ?? 0);
 		const idleSeconds = Math.max(0, Math.round(idleMs / 1000));
 		const timeoutMinutes = Number(stepInfo?.timeoutMinutes ?? active?.timeoutMinutes ?? 30);
 		const elapsedStepMs = stepInfo?.startedAt ? now - (Date.parse(stepInfo.startedAt) || now) : 0;
@@ -273,7 +289,11 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 
 	if (health === "running" && orchestratorAlive && (phase === "awaiting_plan_approval" || phase === "blocked")) {
 		health = "needs_input";
-		reasons.push(phase === "awaiting_plan_approval" ? "Waiting for plan approval in the orchestrator session" : `Blocked: ${state.blockedReason ?? "needs human input"}`);
+		reasons.push(
+			phase === "awaiting_plan_approval"
+				? "Waiting for plan approval in the orchestrator session"
+				: `Blocked: ${state.blockedReason ?? "needs human input"}`,
+		);
 	}
 
 	// --- Primary tmux target (one-click jump) ---
@@ -305,7 +325,10 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 		});
 
 	const idleSeconds = stepInfo?.startedAt
-		? Math.max(0, Math.round((now - Math.max(Date.parse(stepInfo.startedAt) || now, stepInfo.latestActivityMs ?? 0)) / 1000))
+		? Math.max(
+				0,
+				Math.round((now - Math.max(Date.parse(stepInfo.startedAt) || now, stepInfo.latestActivityMs ?? 0)) / 1000),
+			)
 		: Math.max(0, Math.round((now - (Date.parse(state.updatedAt ?? "") || now)) / 1000));
 
 	return {
@@ -332,11 +355,11 @@ async function classifyRun({ config, projectKey, runDir, state, inventory, stall
 		// never traversed and the runsDir containment boundary stays intact.
 		workspace: workspaceSummary(state.workspace),
 		stepRelDir: stepInfo?.stepDir ? relative(runDir, stepInfo.stepDir).split("\\").join("/") : null,
-		orchestrator: orch
-			? { ...orch, alive: orchestratorAlive, detail: orchestratorDetail }
-			: null,
+		orchestrator: orch ? { ...orch, alive: orchestratorAlive, detail: orchestratorDetail } : null,
 		orchestratorAlive,
-		activeStep: active ? { ...active, ...(stepInfo ? { status: stepInfo.status, hasExitCode: stepInfo.hasExitCode } : {}) } : null,
+		activeStep: active
+			? { ...active, ...(stepInfo ? { status: stepInfo.status, hasExitCode: stepInfo.hasExitCode } : {}) }
+			: null,
 		step: stepInfo,
 		health,
 		reasons,

@@ -1,0 +1,84 @@
+# Minimal, $0 CI for a public repository: run the zero-dependency node:test suite.
+#
+# Policy (deliberate):
+#   - Runs ONLY on pushes to `main` (+ manual workflow_dispatch): feature branches
+#     never burn Actions minutes.
+#   - Linting / formatting / type-checking are enforced LOCALLY (repo-root Biome,
+#     `npm run check`) and inside the choregos agent workflow prompts — never here.
+#   - Zero extra tools: tmux comes from apt, jiti@2 (zero transitive deps) is
+#     installed into a temp prefix only so the tests can import the .ts modules.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - LICENSE
+      - docs/**
+      - README.md
+      - extensions/choregos/README.md
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: node --test (Node 22, ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install tmux
+        run: |
+          if ! command -v tmux >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends tmux
+          fi
+          tmux -V
+
+      - name: Configure git defaults and stub agent binaries
+        run: |
+          # Tests create temp repositories; pin the initial branch so assertions
+          # that hardcode `main` never depend on runner defaults.
+          git config --global init.defaultBranch main
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+
+          # The default config resolves `agy` / `pi` by name; the tests only check
+          # that these binaries exist, so harmless stubs keep the suite runnable.
+          mkdir -p "$RUNNER_TEMP/stub-bin"
+          for bin in agy pi; do
+            printf '#!/bin/sh\necho "stub %s invoked unexpectedly in CI" >&2\nexit 1\n' "$bin" > "$RUNNER_TEMP/stub-bin/$bin"
+            chmod +x "$RUNNER_TEMP/stub-bin/$bin"
+          done
+          echo "$RUNNER_TEMP/stub-bin" >> "$GITHUB_PATH"
+
+      - name: Install jiti (test-only TypeScript loader)
+        run: |
+          npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/jiti" jiti@2
+          echo "JITI_PATH=$RUNNER_TEMP/jiti/node_modules/jiti/lib/jiti.mjs" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        env:
+          # UTF-8 locale defence in depth: tmux collapses tab separators in `-F`
+          # output under the C/POSIX locale, which would break inventory parsing.
+          LANG: C.UTF-8
+          LC_ALL: C.UTF-8
+        run: cd extensions/choregos && node --test

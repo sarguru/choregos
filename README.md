@@ -181,13 +181,67 @@ Notes:
 
 ## Tests
 
-Zero-dependency suite under `extensions/choregos/test/` (node:test + node:assert; uses the `jiti` bundled with your pi installation to load `.ts` modules, and isolated tmux sockets):
+Zero-dependency suite under `extensions/choregos/test/` (node:test + node:assert; uses the `jiti` bundled with your pi installation — or a locally installed `node_modules/jiti`, or an explicit `JITI_PATH` — to load `.ts` modules, and isolated tmux sockets):
 
 ```bash
 cd extensions/choregos && node --test
+# or, from the repository root:
+npm test
 ```
 
-Covers strict verdict parsing, run-ID traversal safety, config hardening (including `workspace` validation + global-only enforcement), spec-hash integrity, runner fail-fast/streaming, step recovery, abort scope/race safety, detached orchestrator launch/survival/resume against an isolated tmux server, repo-local worktree isolation (default-branch basing, `.git/info/exclude` idempotency, parallel runs, re-attach recovery, malicious-hook/fsmonitor blocking, removal containment guards), diff/snapshot `baseRef` handling, discovery classification, and viewer security (localhost CSRF/Host/traversal guards + non-localhost token auth).
+Covers strict verdict parsing, run-ID traversal safety, config hardening (including `workspace` validation + global-only enforcement), spec-hash integrity, runner fail-fast/streaming, step recovery, abort scope/race safety, detached orchestrator launch/survival/resume against an isolated tmux server, repo-local worktree isolation (default-branch basing, `.git/info/exclude` idempotency, parallel runs, re-attach recovery, malicious-hook/fsmonitor blocking, removal containment guards), diff/snapshot `baseRef` handling, discovery classification, viewer security (localhost CSRF/Host/traversal guards + non-localhost token auth), UTF-8 locale hardening for tmux child environments, the `jiti` resolution fallback chain, and the generic worker/reviewer/auditor verification contract.
+
+## CI (GitHub Actions)
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) is deliberately minimal and free ($0 on public repositories):
+
+- **Triggers**: `push` to `main` only, plus manual `workflow_dispatch`. There is no `pull_request` trigger, so feature branches and PRs never consume Actions minutes.
+- **Runs**: the `node:test` suite only, on `ubuntu-latest` with Node 22 — installs `tmux`, pins git defaults, provides stub `agy`/`pi` binaries, installs `jiti@2`, then runs `cd extensions/choregos && node --test` under a UTF-8 locale.
+- **Does NOT lint**: formatting/lint/type-checking are never run in CI. They are enforced locally (below) and inside the choregos agent workflow itself.
+- `paths-ignore` covers only non-runtime docs (`LICENSE`, `docs/**`, `README.md`, `extensions/choregos/README.md`) — `orchestrator-prompt.md` and `skills/choregos/SKILL.md` are runtime assets covered by tests, so they always trigger CI.
+
+## Local quality checks (Biome)
+
+[Biome](https://biomejs.dev) (MIT, single binary) is the **only** devDependency. The extension itself stays zero-runtime-dependency; all repo tooling lives at the repository root and is excluded from the published package by the `package.json` `files` allowlist.
+
+```bash
+npm install        # installs Biome (devDependency only)
+npm run check      # lint + format check (the single command to run before pushing)
+npm run check:fix  # auto-fix what is safe
+npm run lint       # biome lint .
+npm run format     # biome format --write .
+npm run format:check
+npm test           # cd extensions/choregos && node --test
+```
+
+Notes:
+- `biome.json` formats `.ts`/`.mjs` with tabs (line width 120, double quotes, semicolons) and JSON with 2-space indentation.
+- `extensions/choregos/web/ui.html` is **lint-only** (`html.linter` on, `html.formatter` off): Biome's HTML formatter reflows the entire inline `<script type="module">` block (716 → 1329 lines), and the viewer tests assert structural details of that block (top-level `function workspacePill` with a column-0 closing brace). Formatting keeps the `"__WF_TOKEN__"` literal intact — the reflow, not quote handling, is what breaks the contract.
+- Markdown is intentionally not formatted by Biome (`!**/*.md`): the docs are prompt/skill assets whose exact text is asserted by tests.
+- The linter runs the full recommended preset. Only six narrow rules are turned off, each because of a deliberate baseline finding: `noExplicitAny` (parsed agent payloads in `lib/runner.ts`/`index.ts`), `noControlCharactersInRegex` and `noAssignInExpressions` (the ANSI parser in `web/ui.html`), `noUselessEscapeInRegex` (its character-class escape), `useButtonType` (`<button>`s created by the `el()` helper, which always wires a handler), and `noDescendingSpecificity` (ui.html's intentional `#id .class` layering). No rule *group* is disabled.
+- `.choregos/` (active per-run worktrees, excluded via `.git/info/exclude` rather than `.gitignore`), `node_modules`, `package-lock.json`, `workflow-runs/`, `.pi/` and `tmp/` are excluded from checks.
+
+### Optional pre-push hook
+
+```bash
+npm run hooks:install   # git config core.hooksPath .githooks
+```
+
+`.githooks/pre-push` then runs the local check before every push. It resolves an already-installed Biome binary from the current worktree's `node_modules/.bin/biome`, the main checkout's `node_modules/.bin/biome` (for linked `.choregos/worktrees/<runId>` checkouts that have no `node_modules` of their own), or `PATH`, then runs `biome check .` directly. It downloads nothing and can be bypassed with `git push --no-verify`. If Biome is not installed anywhere, the hook exits non-zero and prints guidance to run `npm install` in the repository (or bypass with `git push --no-verify`). choregos's own git calls are unaffected (they already pass `-c core.hooksPath=/dev/null`).
+
+## Release / continuous delivery
+
+The primary distribution channel is git-based, with no publishing step and no secrets:
+
+```bash
+pi install git:github.com/sarguru/choregos
+```
+
+Nothing is published to npm today. If an npm artifact is ever wanted, the secret-free path is GitHub Actions with **npm OIDC Trusted Publishing**: a tag-triggered workflow that runs `npm publish --provenance` using a short-lived OIDC token (no `NPM_TOKEN` secret). That job does not exist yet and must be added deliberately; adding it would also require configuring the trusted publisher on npmjs.com.
+
+## Agent-side quality enforcement
+
+The workflow itself enforces the repository's own checks: workers discover the target repository's configured test/lint/format-check/type-check commands (from `package.json` scripts, `Makefile`, `Justfile`, `pyproject.toml`, `Cargo.toml`, or other project configuration), run them before calling `request_review`, and report the commands and results. Reviewers and the auditor independently re-run those checks read-only and must return `REJECT` when any of them fail. This is generic behaviour — no repository-specific tooling is baked into the extension.
 
 ## License
 

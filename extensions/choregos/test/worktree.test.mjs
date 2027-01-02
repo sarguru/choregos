@@ -10,13 +10,14 @@
  * fsmonitor blocking, removeRunWorktree containment guards, graceful
  * degradation, branch sanitization/collisions, and abort cleanup policies.
  */
-import test from "node:test";
+
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createHash } from "node:crypto";
+import test from "node:test";
 import { cleanupDir, loadTs, makeTempDir, testConfig } from "./helpers.mjs";
 
 // ---------------------------------------------------------------------------
@@ -33,13 +34,16 @@ function writeAt(file, content) {
 }
 
 /**
- * Create a temp git repo with one commit (default branch `main`). Returns the
- * REALPATH'd directory so callers match worktree paths exactly (macOS resolves
- * $TMPDIR through /private, and `repoRoot` is a realpath by design).
+ * Create a temp git repo with one commit (branch `main`). `-b main` is required:
+ * assertions downstream hardcode `main`, and a machine with
+ * init.defaultBranch=master would otherwise break them.
+ *
+ * Returns the REALPATH'd directory so callers match worktree paths exactly
+ * (macOS resolves $TMPDIR through /private, and `repoRoot` is a realpath by design).
  */
 function makeGitRepo(prefix = "wf-wt-repo-", files = { "README.md": "# repo\n" }) {
 	const dir = realpathSync(makeTempDir(prefix));
-	git(dir, ["init", "-q"]);
+	git(dir, ["init", "-q", "-b", "main"]);
 	git(dir, ["config", "user.email", "test@example.com"]);
 	git(dir, ["config", "user.name", "choregos test"]);
 	for (const [name, content] of Object.entries(files)) writeAt(join(dir, name), content);
@@ -63,11 +67,14 @@ function piAssistantLine(text) {
 
 /** Fake worker: records $PWD, writes a file, and emits valid pi output. */
 function fakeWorker(pwdLog, fileName = "greeting.txt") {
-	return fakeAgentBin(makeTempDir("wf-wt-bin-"), [
-		`pwd > ${JSON.stringify(pwdLog)}`,
-		`echo "hello" > ${JSON.stringify(fileName)}`,
-		`echo ${JSON.stringify(piAssistantLine("worker implemented the change"))}`,
-	].join("\n"));
+	return fakeAgentBin(
+		makeTempDir("wf-wt-bin-"),
+		[
+			`pwd > ${JSON.stringify(pwdLog)}`,
+			`echo "hello" > ${JSON.stringify(fileName)}`,
+			`echo ${JSON.stringify(piAssistantLine("worker implemented the change"))}`,
+		].join("\n"),
+	);
 }
 
 /** Fake agy auditor: emits a SUCCESS result event carrying VERDICT: APPROVE. */
@@ -178,7 +185,9 @@ test("implementWorkflow isolates the worker in <repoRoot>/.choregos/worktrees/<r
 	const afterAudit = await stateMod.loadState(runDir);
 	assert.equal(afterAudit.phase, "done", "APPROVE must move the run to done");
 
-	const auditWs = JSON.parse(await readFile(join(runDir, "workers", `cycle-${st.workerCycles}`, "workspace.json"), "utf8"));
+	const auditWs = JSON.parse(
+		await readFile(join(runDir, "workers", `cycle-${st.workerCycles}`, "workspace.json"), "utf8"),
+	);
 	assert.equal(auditWs.worktreePath, ws.worktreePath);
 	assert.equal(auditWs.baseCommit, ws.baseCommit);
 	// The auditor's own step.json records the worktree as its cwd.
@@ -212,13 +221,21 @@ test("ensureWorktreeExcluded is idempotent and never touches .gitignore (also fr
 	const run1 = wt.ensureRunWorktree({ config, cwd: repo, state: { runId: "run-a", task: "Task A" } });
 	assert.equal(run1.ok, true, run1.error);
 	const excludePath = join(repo, ".git", "info", "exclude");
-	assert.equal(readFileSync(excludePath, "utf8").match(/(^|\n)\.choregos\/\n/g)?.length, 1, "pattern must appear exactly once");
+	assert.equal(
+		readFileSync(excludePath, "utf8").match(/(^|\n)\.choregos\/\n/g)?.length,
+		1,
+		"pattern must appear exactly once",
+	);
 	assert.equal(existsSync(join(repo, ".gitignore")), false);
 	assert.equal(git(repo, ["status", "--porcelain"]).stdout.trim(), "");
 
 	const run2 = wt.ensureRunWorktree({ config, cwd: repo, state: { runId: "run-b", task: "Task B" } });
 	assert.equal(run2.ok, true, run2.error);
-	assert.equal(readFileSync(excludePath, "utf8").match(/(^|\n)\.choregos\/\n/g)?.length, 1, "must stay idempotent across runs");
+	assert.equal(
+		readFileSync(excludePath, "utf8").match(/(^|\n)\.choregos\/\n/g)?.length,
+		1,
+		"must stay idempotent across runs",
+	);
 	assert.equal(existsSync(join(run1.workspace.worktreePath, ".git")), true);
 	assert.equal(existsSync(join(run2.workspace.worktreePath, ".git")), true);
 
@@ -235,7 +252,10 @@ test("ensureWorktreeExcluded is idempotent and never touches .gitignore (also fr
 	const linkedRoot = join(repo, "linked-worktree");
 	git(repo, ["worktree", "add", "-b", "test-linked", linkedRoot, "HEAD"]);
 	assert.ok(existsSync(join(linkedRoot, ".git")), "linked worktree must have .git");
-	assert.ok(!readFileSync(join(linkedRoot, ".git"), "utf8").includes("[core]"), ".git in linked worktree must be a file, not a dir");
+	assert.ok(
+		!readFileSync(join(linkedRoot, ".git"), "utf8").includes("[core]"),
+		".git in linked worktree must be a file, not a dir",
+	);
 	// Ensure .choregos/ is NOT already in the exclude file for this test.
 	const freshExcludePath = join(repo, ".git", "info", "exclude");
 	const freshContent = existsSync(freshExcludePath) ? readFileSync(freshExcludePath, "utf8") : "";
@@ -245,7 +265,10 @@ test("ensureWorktreeExcluded is idempotent and never touches .gitignore (also fr
 		writeFileSync(freshExcludePath, lines.join("\n"), "utf8");
 	}
 	const fromInside = wt.ensureWorktreeExcluded(linkedRoot, join(linkedRoot, ".choregos", "worktrees"));
-	assert.ok(fromInside.ok || fromInside.skipped, `linked-worktree exclude must not crash: ${JSON.stringify(fromInside)}`);
+	assert.ok(
+		fromInside.ok || fromInside.skipped,
+		`linked-worktree exclude must not crash: ${JSON.stringify(fromInside)}`,
+	);
 	// Verify .choregos/ was written to the COMMON git dir's exclude file.
 	assert.match(readFileSync(freshExcludePath, "utf8"), /\.choregos\//, ".choregos/ must be added to common exclude");
 	const direct = wt.ensureWorktreeExcluded(repo, join(repo, ".choregos", "worktrees"));
@@ -279,14 +302,27 @@ test("worktrees always start from the default branch even when main is on an unm
 	assert.equal(ws.prBaseBranch, "main");
 	assert.equal(ws.mainHeadBranch, "feat-unmerged");
 	assert.equal(ws.mainBranchDiverged, true);
-	assert.equal(existsSync(join(ws.worktreePath, "feature-only.txt")), false, "unmerged feature file must NOT be in the worktree");
-	assert.equal(git(repo, ["branch", "--show-current"]).stdout.trim(), "feat-unmerged", "main checkout must stay on its branch");
+	assert.equal(
+		existsSync(join(ws.worktreePath, "feature-only.txt")),
+		false,
+		"unmerged feature file must NOT be in the worktree",
+	);
+	assert.equal(
+		git(repo, ["branch", "--show-current"]).stdout.trim(),
+		"feat-unmerged",
+		"main checkout must stay on its branch",
+	);
 	assert.equal(existsSync(join(repo, "feature-only.txt")), true);
 	// The divergence warning names the checked-out branch.
 	assert.match(wt.workspaceDivergenceWarning(ws) ?? "", /feat-unmerged/);
 
 	// Explicit base_branch override.
-	const overridden = wt.ensureRunWorktree({ config, cwd: repo, state: { runId: "run-explicit", task: "Explicit base" }, baseBranch: "feat-unmerged" });
+	const overridden = wt.ensureRunWorktree({
+		config,
+		cwd: repo,
+		state: { runId: "run-explicit", task: "Explicit base" },
+		baseBranch: "feat-unmerged",
+	});
 	assert.equal(overridden.ok, true, overridden.error);
 	assert.equal(existsSync(join(overridden.workspace.worktreePath, "feature-only.txt")), true);
 	assert.equal(overridden.workspace.baseRef, "refs/heads/feat-unmerged");
@@ -304,9 +340,17 @@ test("worktrees always start from the default branch even when main is on an unm
 	git(behind, ["checkout", "-q", "main"]);
 	const localMainSha = git(behind, ["rev-parse", "refs/heads/main"]).stdout.trim();
 	assert.notEqual(localMainSha, aheadSha);
-	const behindRes = wt.ensureRunWorktree({ config: await testConfig(), cwd: behind, state: { runId: "run-behind", task: "Stale local main" } });
+	const behindRes = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: behind,
+		state: { runId: "run-behind", task: "Stale local main" },
+	});
 	assert.equal(behindRes.ok, true, behindRes.error);
-	assert.equal(behindRes.workspace.baseRef, "refs/remotes/origin/main", "stale local default must yield to the remote-tracking ref");
+	assert.equal(
+		behindRes.workspace.baseRef,
+		"refs/remotes/origin/main",
+		"stale local default must yield to the remote-tracking ref",
+	);
 	assert.equal(behindRes.workspace.baseCommit, aheadSha);
 
 	// (c) local refs/heads/main AHEAD of refs/remotes/origin/main -> local wins.
@@ -318,13 +362,22 @@ test("worktrees always start from the default branch even when main is on an unm
 	git(ahead, ["add", "-A"]);
 	git(ahead, ["commit", "-qm", "local ahead"]);
 	const localAheadSha = git(ahead, ["rev-parse", "HEAD"]).stdout.trim();
-	const aheadRes = wt.ensureRunWorktree({ config: await testConfig(), cwd: ahead, state: { runId: "run-ahead", task: "Local main ahead" } });
+	const aheadRes = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: ahead,
+		state: { runId: "run-ahead", task: "Local main ahead" },
+	});
 	assert.equal(aheadRes.ok, true, aheadRes.error);
 	assert.equal(aheadRes.workspace.baseRef, "refs/heads/main");
 	assert.equal(aheadRes.workspace.baseCommit, localAheadSha);
 
 	// An explicit base branch that resolves to nothing fails fast (never HEAD).
-	const badBase = wt.ensureRunWorktree({ config: await testConfig(), cwd: ahead, state: { runId: "run-badb", task: "Bad base" }, baseBranch: "nope-missing" });
+	const badBase = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: ahead,
+		state: { runId: "run-badb", task: "Bad base" },
+		baseBranch: "nope-missing",
+	});
 	assert.equal(badBase.ok, false);
 	assert.match(badBase.error ?? "", /does not resolve|Cannot resolve/, badBase.error);
 	// ...and it must not have created anything.
@@ -356,9 +409,15 @@ test("parallel runs in one repo get disjoint worktrees, branches and diffs", asy
 	writeFileSync(join(a.workspace.worktreePath, "a.txt"), "a\n");
 	writeFileSync(join(b.workspace.worktreePath, "b.txt"), "b\n");
 	assert.equal(existsSync(join(a.workspace.worktreePath, "b.txt")), false);
-	assert.equal(git(repo, ["status", "--porcelain"]).stdout.trim(), "", "main checkout stays clean with two live worktrees");
 	assert.equal(
-		git(repo, ["worktree", "list"]).stdout.split("\n").filter((l) => l.includes(".choregos/worktrees")).length,
+		git(repo, ["status", "--porcelain"]).stdout.trim(),
+		"",
+		"main checkout stays clean with two live worktrees",
+	);
+	assert.equal(
+		git(repo, ["worktree", "list"])
+			.stdout.split("\n")
+			.filter((l) => l.includes(".choregos/worktrees")).length,
 		2,
 	);
 	cleanupDir(repo);
@@ -405,7 +464,7 @@ test("multi-cycle reuse and deleted-worktree re-attach reuse the same branch", a
 // ---------------------------------------------------------------------------
 
 test("launching from a subdirectory keeps the worktree at repoRoot and workCwd in the subdir", async () => {
-	const wt = await import("../lib/worktree.mjs");
+	const _wt = await import("../lib/worktree.mjs");
 	const repo = makeGitRepo("wf-wt-sub-", { "packages/sub/file.txt": "x\n" });
 	const sub = join(repo, "packages", "sub");
 
@@ -447,7 +506,10 @@ test("SAFE_GIT_FLAGS block malicious hooks/fsmonitor and removeRunWorktree enfor
 	const fsmonitor = join(repo, ".git", "evil-fsmonitor.sh");
 	writeFileSync(fsmonitor, `#!/bin/bash\ntouch ${JSON.stringify(join(markerDir, "fsmonitor-ran"))}\n`);
 	chmodSync(fsmonitor, 0o755);
-	writeFileSync(join(repo, ".git", "hooks", "post-checkout"), `#!/bin/bash\ntouch ${JSON.stringify(join(markerDir, "hook-ran"))}\n`);
+	writeFileSync(
+		join(repo, ".git", "hooks", "post-checkout"),
+		`#!/bin/bash\ntouch ${JSON.stringify(join(markerDir, "hook-ran"))}\n`,
+	);
 	chmodSync(join(repo, ".git", "hooks", "post-checkout"), 0o755);
 	const cfg = readFileSync(join(repo, ".git", "config"), "utf8");
 	writeFileSync(
@@ -459,17 +521,29 @@ test("SAFE_GIT_FLAGS block malicious hooks/fsmonitor and removeRunWorktree enfor
 	const created = wt.ensureRunWorktree({ config, cwd: repo, state: { runId: "run-evil", task: "Evil config" } });
 	assert.equal(created.ok, true, created.error);
 
-	const removed = wt.removeRunWorktree({ config, state: { runId: "run-evil", task: "Evil config", workspace: created.workspace }, force: true });
+	const removed = wt.removeRunWorktree({
+		config,
+		state: { runId: "run-evil", task: "Evil config", workspace: created.workspace },
+		force: true,
+	});
 	assert.equal(removed.ok, true, removed.error);
 	assert.equal(removed.removed, true);
 	assert.equal(existsSync(created.workspace.worktreePath), false);
-	assert.equal(git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${created.workspace.branch}`]).status, 0, "branch ref must survive removal");
+	assert.equal(
+		git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${created.workspace.branch}`]).status,
+		0,
+		"branch ref must survive removal",
+	);
 	assert.equal(existsSync(join(markerDir, "hook-ran")), false, "post-checkout hook must never run");
 	assert.equal(existsSync(join(markerDir, "fsmonitor-ran")), false, "core.fsmonitor must be disabled");
 
 	// Containment guards: repoRoot, the worktrees base dir and outside paths.
 	const guardConfig = await testConfig();
-	const mkState = (worktreePath) => ({ runId: "run-guard", task: "t", workspace: { ...created.workspace, isolated: true, worktreePath } });
+	const mkState = (worktreePath) => ({
+		runId: "run-guard",
+		task: "t",
+		workspace: { ...created.workspace, isolated: true, worktreePath },
+	});
 	const refusals = [
 		["repoRoot", repo],
 		["worktrees base", join(repo, ".choregos", "worktrees")],
@@ -501,7 +575,11 @@ test("SAFE_GIT_FLAGS block malicious hooks/fsmonitor and removeRunWorktree enfor
 test("Theatron artifact/runId boundaries reject traversal into .choregos worktrees", async () => {
 	const repo = makeGitRepo("wf-wt-artifact-");
 	const wt = await import("../lib/worktree.mjs");
-	const created = wt.ensureRunWorktree({ config: await testConfig(), cwd: repo, state: { runId: "run-art", task: "Artifact containment" } });
+	const created = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: repo,
+		state: { runId: "run-art", task: "Artifact containment" },
+	});
 	assert.equal(created.ok, true);
 	const { isSafeRunId } = await import("../lib/state-core.mjs");
 	// Only a bare run id is ever a valid artifact/run key.
@@ -554,7 +632,10 @@ test("implementWorkflow degrades gracefully for non-git, unborn HEAD and inplace
 	assert.equal(nrResult.ok, true, nrResult.error);
 	assert.equal(nrResult.workspace.isolated, true);
 	assert.equal(nrResult.workspace.hasRemote, false);
-	assert.match(wf.doneNextHint({ phase: "done", workspace: nrResult.workspace }, nrConfig), /SKIP push\/PR because no remote/);
+	assert.match(
+		wf.doneNextHint({ phase: "done", workspace: nrResult.workspace }, nrConfig),
+		/SKIP push\/PR because no remote/,
+	);
 
 	// (d) workspace.mode = "inplace".
 	const inplaceRepo = makeGitRepo("wf-inplace-");
@@ -569,10 +650,16 @@ test("implementWorkflow degrades gracefully for non-git, unborn HEAD and inplace
 	assert.equal(inplaceResult.workspace.reason, "disabled_by_config");
 
 	// Non-git runs skip commit/PR entirely.
-	assert.match(wf.doneNextHint({ phase: "done", workspace: plainResult.workspace }, plainConfig), /not a git repository/i);
+	assert.match(
+		wf.doneNextHint({ phase: "done", workspace: plainResult.workspace }, plainConfig),
+		/not a git repository/i,
+	);
 	// autoFinalize=false disables the guidance.
 	assert.match(
-		wf.doneNextHint({ phase: "done", workspace: nrResult.workspace }, { ...nrConfig, workspace: { ...nrConfig.workspace, autoFinalize: false } }),
+		wf.doneNextHint(
+			{ phase: "done", workspace: nrResult.workspace },
+			{ ...nrConfig, workspace: { ...nrConfig.workspace, autoFinalize: false } },
+		),
 		/autoFinalize=false/,
 	);
 
@@ -642,11 +729,16 @@ test("abortRunOnDisk honours cleanupOnAbort never/force and explicit removeWorkt
 		const result = await orch.abortRunOnDisk({ config, runDir, killTmux: false, removeWorktree });
 		assert.equal(result.ok, true, result.error);
 		// An explicit removeWorktree flag overrides the configured policy.
-		const expectRemoved = removeWorktree === true ? true : removeWorktree === false ? false : cleanupOnAbort === "force";
+		const expectRemoved =
+			removeWorktree === true ? true : removeWorktree === false ? false : cleanupOnAbort === "force";
 		assert.equal(result.worktree?.removed === true, expectRemoved, `${label}: ${JSON.stringify(result.worktree)}`);
 		assert.equal(existsSync(created.workspace.worktreePath), !expectRemoved, `${label}: worktree existence mismatch`);
 		// The branch ref always survives.
-		assert.equal(git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${created.workspace.branch}`]).status, 0, `${label}: branch ref lost`);
+		assert.equal(
+			git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${created.workspace.branch}`]).status,
+			0,
+			`${label}: branch ref lost`,
+		);
 		const after = await stateMod.loadState(runDir);
 		if (expectRemoved) assert.ok(after.workspace.removedAt, `${label}: removedAt must be recorded`);
 		else assert.equal(after.workspace.removedAt, undefined, `${label}: removedAt must stay unset`);
@@ -703,7 +795,11 @@ test("resolveWorkCwd prefers the isolated worktree and falls back cleanly", asyn
 	assert.equal(wt.resolveWorkCwd({}, "/fallback"), "/fallback");
 
 	const repo = makeGitRepo("wf-wt-resolve-");
-	const created = wt.ensureRunWorktree({ config: await testConfig(), cwd: repo, state: { runId: "run-res", task: "Resolve" } });
+	const created = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: repo,
+		state: { runId: "run-res", task: "Resolve" },
+	});
 	assert.equal(created.ok, true);
 	assert.equal(wt.resolveWorkCwd({ workspace: created.workspace }, repo), created.workspace.worktreePath);
 
@@ -729,7 +825,7 @@ test("auditWorkflow refuses to audit the main checkout when the worktree is gone
 	config.piBin = fakeWorker(join(makeTempDir("wf-wt-gonelog-"), "pwd.log"), "gone.txt");
 	config.roles.worker = { kind: "pi", model: "fake-worker", timeoutMinutes: 5 };
 	config.roles.reviewer = { kind: "pi", model: "fake-reviewer", timeoutMinutes: 5 };
-	const runDir = await makeApprovedRun(stateMod, config, repo, "run-gone");
+	const _runDir = await makeApprovedRun(stateMod, config, repo, "run-gone");
 
 	const impl = await wf.implementWorkflow({ config, cwd: repo, runId: "run-gone" });
 	assert.equal(impl.ok, true, impl.error);
@@ -765,7 +861,11 @@ test("orchestrator prompt, skill and READMEs document draft-PR finalization", as
 		assert.match(text, /worktree/i, `${file} must document worktrees`);
 	}
 	const prompt = readFileSync(files[0], "utf8");
-	assert.match(prompt, /Marking the draft \*\*Ready for Review is always the human's job\*\*/, "orchestrator prompt must state Draft -> Ready is the human's job");
+	assert.match(
+		prompt,
+		/Marking the draft \*\*Ready for Review is always the human's job\*\*/,
+		"orchestrator prompt must state Draft -> Ready is the human's job",
+	);
 	assert.match(prompt, /gh pr ready/, "orchestrator prompt must forbid gh pr ready");
 	const skill = readFileSync(files[1], "utf8");
 	assert.match(skill, /sweeper|stale-worktree/i, "SKILL.md must note the deferred stale-worktree sweeper");
@@ -780,7 +880,11 @@ test("a pre-existing worktree at the run path is adopted with its real checked-o
 	const added = git(repo, ["worktree", "add", "-b", "choregos/run-adopt-manual", worktreePath, "HEAD"]);
 	assert.equal(added.status, 0, added.stderr);
 
-	const created = wt.ensureRunWorktree({ config: await testConfig(), cwd: repo, state: { runId: "run-adopt", task: "Adopt existing" } });
+	const created = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: repo,
+		state: { runId: "run-adopt", task: "Adopt existing" },
+	});
 	assert.equal(created.ok, true, created.error);
 	assert.equal(created.reused, true);
 	// The branch must be the ACTUAL checked-out branch name, never a full ref.
@@ -815,11 +919,19 @@ test("external worktreesDir supports a second run in the same repo and forced re
 		assert.equal(existsSync(join(ws.worktreePath, ".git")), true);
 	}
 
-	const removed = wt.removeRunWorktree({ config, state: { runId: "run-ext3", task: "Second external run", workspace: second.workspace }, force: true });
+	const removed = wt.removeRunWorktree({
+		config,
+		state: { runId: "run-ext3", task: "Second external run", workspace: second.workspace },
+		force: true,
+	});
 	assert.equal(removed.ok, true, removed.error);
 	assert.equal(removed.removed, true);
 	assert.equal(existsSync(second.workspace.worktreePath), false);
-	assert.equal(git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${second.workspace.branch}`]).status, 0, "branch must survive");
+	assert.equal(
+		git(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${second.workspace.branch}`]).status,
+		0,
+		"branch must survive",
+	);
 	// The first worktree is untouched and a third run still works.
 	assert.equal(existsSync(join(first.workspace.worktreePath, ".git")), true);
 	const third = wt.ensureRunWorktree({ config, cwd: repo, state: { runId: "run-ext4", task: "Third external run" } });
@@ -850,7 +962,16 @@ test("a symlinked .choregos parent is refused before worktrees/ ever exists", as
 	// Removal with a tampered state pointing at that path is refused too.
 	const res = wt.removeRunWorktree({
 		config,
-		state: { runId: "run-sym", task: "t", workspace: { mode: "worktree", isolated: true, repoRoot: repo, worktreePath: join(repo, ".choregos", "worktrees", "run-sym") } },
+		state: {
+			runId: "run-sym",
+			task: "t",
+			workspace: {
+				mode: "worktree",
+				isolated: true,
+				repoRoot: repo,
+				worktreePath: join(repo, ".choregos", "worktrees", "run-sym"),
+			},
+		},
 		force: true,
 	});
 	assert.equal(res.ok, false);
@@ -865,12 +986,20 @@ test("re-attach and dangling-symlink worktree paths are refused", async () => {
 
 	// (a) re-attach after the worktree dir vanished must refuse a symlinked parent.
 	const repo = makeGitRepo("wf-wt-relink-");
-	const created = wt.ensureRunWorktree({ config: await testConfig(), cwd: repo, state: { runId: "run-relink", task: "Relink" } });
+	const created = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: repo,
+		state: { runId: "run-relink", task: "Relink" },
+	});
 	assert.equal(created.ok, true, created.error);
 	await rm(join(repo, ".choregos"), { recursive: true, force: true });
 	const outside = realpathSync(makeTempDir("wf-wt-relinkout-"));
 	spawnSync("/bin/ln", ["-s", outside, join(repo, ".choregos")]);
-	const reattached = wt.ensureRunWorktree({ config: await testConfig(), cwd: repo, state: { runId: "run-relink", task: "Relink", workspace: created.workspace } });
+	const reattached = wt.ensureRunWorktree({
+		config: await testConfig(),
+		cwd: repo,
+		state: { runId: "run-relink", task: "Relink", workspace: created.workspace },
+	});
 	assert.equal(reattached.ok, false, "re-attach must refuse a symlinked parent");
 	assert.match(reattached.error ?? "", /symlink/i, reattached.error);
 
@@ -882,7 +1011,11 @@ test("re-attach and dangling-symlink worktree paths are refused", async () => {
 	spawnSync("/bin/ln", ["-s", join(outside, "does-not-exist"), dangle]);
 	const removed = wt.removeRunWorktree({
 		config: await testConfig(),
-		state: { runId: "run-dangle", task: "t", workspace: { mode: "worktree", isolated: true, repoRoot: repo2, worktreePath: dangle } },
+		state: {
+			runId: "run-dangle",
+			task: "t",
+			workspace: { mode: "worktree", isolated: true, repoRoot: repo2, worktreePath: dangle },
+		},
 		force: true,
 	});
 	assert.equal(removed.ok, false);
@@ -920,7 +1053,12 @@ test("subdir launch falls back to the worktree root when the subdir is not on th
 	assert.equal(existsSync(join(ws.worktreePath, "README.md")), true);
 
 	// An explicit base branch that HAS the subdir keeps the nested workCwd.
-	const overridden = wt.ensureRunWorktree({ config, cwd, state: { runId: "run-sub3", task: "Subdir override" }, baseBranch: "feat-only" });
+	const overridden = wt.ensureRunWorktree({
+		config,
+		cwd,
+		state: { runId: "run-sub3", task: "Subdir override" },
+		baseBranch: "feat-only",
+	});
 	assert.equal(overridden.ok, true, overridden.error);
 	assert.equal(overridden.workspace.relSubdir, join("packages", "sub"));
 	assert.equal(overridden.workspace.workCwd, join(overridden.workspace.worktreePath, "packages", "sub"));
@@ -981,7 +1119,12 @@ test("abortRunOnDisk skips worktree events without a worktree and never double-r
 	assert.equal(firstAbort.worktree?.removed, false);
 	assert.equal(firstAbort.worktree?.reason, "policy_never");
 	assert.equal(existsSync(created.workspace.worktreePath), true);
-	const secondAbort = await orch.abortRunOnDisk({ config: config2, runDir: runDir2, killTmux: false, removeWorktree: true });
+	const secondAbort = await orch.abortRunOnDisk({
+		config: config2,
+		runDir: runDir2,
+		killTmux: false,
+		removeWorktree: true,
+	});
 	assert.equal(secondAbort.ok, true, secondAbort.error);
 	assert.equal(secondAbort.worktree?.removed, true);
 	assert.equal(existsSync(created.workspace.worktreePath), false);
@@ -1008,7 +1151,10 @@ test("workspace config repairs unsafe branchPrefix/root values", async () => {
 	const warnings = [];
 	validateConfig(tooLong, warnings);
 	assert.equal(tooLong.workspace.branchPrefix, "choregos");
-	assert.ok(warnings.some((w) => /workspace\.branchPrefix/.test(w)), warnings.join("\n"));
+	assert.ok(
+		warnings.some((w) => /workspace\.branchPrefix/.test(w)),
+		warnings.join("\n"),
+	);
 
 	const unsafePrefix = defaultConfig();
 	unsafePrefix.workspace.branchPrefix = "../evil";

@@ -4,19 +4,24 @@
  * - agy stream-json NDJSON parsing in runner.ts and lib/streamfmt.mjs.
  * - Legacy single-object agy JSON still parses identically.
  */
-import test from "node:test";
+
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadTs, testConfig, cleanupDir, waitFor } from "./helpers.mjs";
+import test from "node:test";
+import { cleanupDir, loadTs, testConfig, waitFor } from "./helpers.mjs";
 
 test("runStep fails fast (<2s) when tmux launch fails with useTmux=true", async () => {
 	const { runStep } = await loadTs("lib/runner.ts");
 	const config = await testConfig();
 	config.tmux.enabled = true;
 	config.tmuxBin = "/nonexistent/tmux-bin";
+	// The launch fails before anything is executed, but the runner still resolves
+	// `agy` while building the command: stub it so contributors without agy on
+	// PATH can run this test.
+	config.agyBin = "/bin/sh";
 	const stepDir = join(mkdtempSync(join(tmpdir(), "wf-step-")), "step");
 	const started = Date.now();
 	const result = await runStep({
@@ -70,10 +75,45 @@ test("runStep writes step.json lifecycle metadata and step.pid", async () => {
 });
 
 const NDJSON_FIXTURE = [
-	JSON.stringify({ event: "init", conversation_id: "conv-123", init: { cwd: "/tmp/x", tools: ["read_file"], permission_mode: "default", model: "gemini-x" } }),
-	JSON.stringify({ event: "step_update", step_update: { conversation_id: "conv-123", step_index: 0, state: "ACTIVE", step_type: "tool", tool_name: "read_file", tool_info: { name: "read_file", parameters: { path: "a.ts" } } } }),
-	JSON.stringify({ event: "step_update", step_update: { conversation_id: "conv-123", step_index: 0, state: "DONE", step_type: "tool", tool_name: "read_file", duration_seconds: 1.5 } }),
-	JSON.stringify({ event: "result", result: { conversation_id: "conv-123", status: "SUCCESS", response: "All done.", duration_seconds: 12.5, num_turns: 3, structured_output: { verdict: "APPROVE", summary: "ok" }, usage: { input_tokens: 100, output_tokens: 50, thinking_tokens: 5, cache_read_tokens: 0, total_tokens: 155 } } }),
+	JSON.stringify({
+		event: "init",
+		conversation_id: "conv-123",
+		init: { cwd: "/tmp/x", tools: ["read_file"], permission_mode: "default", model: "gemini-x" },
+	}),
+	JSON.stringify({
+		event: "step_update",
+		step_update: {
+			conversation_id: "conv-123",
+			step_index: 0,
+			state: "ACTIVE",
+			step_type: "tool",
+			tool_name: "read_file",
+			tool_info: { name: "read_file", parameters: { path: "a.ts" } },
+		},
+	}),
+	JSON.stringify({
+		event: "step_update",
+		step_update: {
+			conversation_id: "conv-123",
+			step_index: 0,
+			state: "DONE",
+			step_type: "tool",
+			tool_name: "read_file",
+			duration_seconds: 1.5,
+		},
+	}),
+	JSON.stringify({
+		event: "result",
+		result: {
+			conversation_id: "conv-123",
+			status: "SUCCESS",
+			response: "All done.",
+			duration_seconds: 12.5,
+			num_turns: 3,
+			structured_output: { verdict: "APPROVE", summary: "ok" },
+			usage: { input_tokens: 100, output_tokens: 50, thinking_tokens: 5, cache_read_tokens: 0, total_tokens: 155 },
+		},
+	}),
 ].join("\n");
 
 const LEGACY_FIXTURE = JSON.stringify({
@@ -105,7 +145,9 @@ test("parseAgyOutput handles NDJSON stream-json and legacy single-object JSON", 
 	assert.equal(legacy.meta.status, "SUCCESS");
 	assert.equal(legacy.error, undefined);
 
-	const failed = parseAgyOutput(JSON.stringify({ event: "result", result: { conversation_id: "c", status: "ERROR", response: "", error: "boom" } }));
+	const failed = parseAgyOutput(
+		JSON.stringify({ event: "result", result: { conversation_id: "c", status: "ERROR", response: "", error: "boom" } }),
+	);
 	assert.match(failed.error ?? "", /agy status ERROR/);
 });
 
@@ -113,11 +155,15 @@ test("streamfmt.mjs formats live NDJSON progress and tees raw lines", async () =
 	const base = mkdtempSync(join(tmpdir(), "wf-fmt-"));
 	const rawPath = join(base, "stdout.raw");
 	const prettyPath = join(base, "progress.log");
-	const res = spawnSync(process.execPath, [new URL("../lib/streamfmt.mjs", import.meta.url).pathname, "--raw", rawPath, "--pretty", prettyPath], {
-		input: NDJSON_FIXTURE + "\n",
-		encoding: "utf8",
-		timeout: 10_000,
-	});
+	const res = spawnSync(
+		process.execPath,
+		[new URL("../lib/streamfmt.mjs", import.meta.url).pathname, "--raw", rawPath, "--pretty", prettyPath],
+		{
+			input: `${NDJSON_FIXTURE}\n`,
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
 	assert.equal(res.status, 0, res.stderr);
 	const pretty = readFileSync(prettyPath, "utf8");
 	assert.match(pretty, /\[agy\] init model=gemini-x/, "init event formatted");
@@ -137,13 +183,20 @@ test("streamfmt.mjs still handles legacy single-object agy JSON and pi events", 
 	const prettyPath = join(base, "progress.log");
 	const input = [
 		JSON.stringify({ type: "tool_execution_start", toolName: "bash", args: { command: "ls" } }),
-		JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "hello" }], stopReason: "stop" } }),
+		JSON.stringify({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "hello" }], stopReason: "stop" },
+		}),
 	].join("\n");
-	const res = spawnSync(process.execPath, [new URL("../lib/streamfmt.mjs", import.meta.url).pathname, "--pretty", prettyPath], {
-		input: input + "\n" + LEGACY_FIXTURE + "\n",
-		encoding: "utf8",
-		timeout: 10_000,
-	});
+	const res = spawnSync(
+		process.execPath,
+		[new URL("../lib/streamfmt.mjs", import.meta.url).pathname, "--pretty", prettyPath],
+		{
+			input: `${input}\n${LEGACY_FIXTURE}\n`,
+			encoding: "utf8",
+			timeout: 10_000,
+		},
+	);
 	assert.equal(res.status, 0, res.stderr);
 	const pretty = readFileSync(prettyPath, "utf8");
 	assert.match(pretty, /→ bash/);
@@ -262,7 +315,11 @@ test("killProcessGroup escalates SIGTERM -> SIGKILL for a TERM-ignoring process"
 		// The process is SIGKILLed; wait for Node to reap it (zombies still answer kill -0).
 		const reaped = await waitFor(() => child.exitCode !== null || child.signalCode !== null, 3000);
 		assert.ok(reaped, "process must be dead after the SIGTERM -> SIGKILL escalation");
-		assert.equal(child.signalCode, "SIGKILL", `expected SIGKILL escalation, got signal=${child.signalCode} code=${child.exitCode}`);
+		assert.equal(
+			child.signalCode,
+			"SIGKILL",
+			`expected SIGKILL escalation, got signal=${child.signalCode} code=${child.exitCode}`,
+		);
 		assert.equal(isProcessAlive(pid), false, "pid must no longer exist once reaped");
 	} finally {
 		cleanupDir(dir);
@@ -337,7 +394,19 @@ test("runStep direct spawn scrubs secrets but keeps runtime + LLM env vars", asy
 	assert.equal(result.ok, true, result.error);
 
 	const childEnv = readFileSync(envLogPath, "utf8");
-	for (const key of ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE", "SSH_AUTH_SOCK", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_SECRET", "KUBECONFIG"]) {
+	for (const key of [
+		"AWS_ACCESS_KEY_ID",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN",
+		"AWS_PROFILE",
+		"SSH_AUTH_SOCK",
+		"GITHUB_TOKEN",
+		"GH_TOKEN",
+		"NPM_TOKEN",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"AZURE_CLIENT_SECRET",
+		"KUBECONFIG",
+	]) {
 		const line = childEnv.split("\n").find((l) => l.startsWith(`${key}=`));
 		assert.ok(line, `${key} must still be reported`);
 		assert.equal(line.split("=").slice(1).join("="), "", `${key} must be unset in the child env`);
@@ -351,10 +420,11 @@ test("runStep direct spawn scrubs secrets but keeps runtime + LLM env vars", asy
 	const script = readFileSync(join(stepDir, "run.sh"), "utf8");
 	assert.match(script, /# Scrub sensitive environment variables inherited from shell\/tmux server/);
 	const unsetIdx = script.indexOf("unset SSH_AUTH_SOCK");
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: the literal bash parameter-expansion text "${!AWS_@}" is exactly what must be searched for.
 	const prefixLoopIdx = script.indexOf('"${!AWS_@}"');
 	const pathIdx = script.indexOf("export PATH=");
 	assert.ok(unsetIdx !== -1 && unsetIdx < pathIdx, "unset block must precede export PATH");
-	assert.ok(prefixLoopIdx !== -1 && prefixLoopIdx < pathIdx, "${!PREFIX@} loop must precede export PATH");
+	assert.ok(prefixLoopIdx !== -1 && prefixLoopIdx < pathIdx, "$!PREFIX@ loop must precede export PATH");
 	assert.match(script, /\[ -n "\$_v" \] && unset "\$_v"/);
 	assert.doesNotMatch(script, /super-secret-viewer-token/, "viewer.authToken must never reach run.sh");
 
@@ -427,6 +497,10 @@ test("runStep (tmux) and workflowStatus route every tmux call through -L chorego
 	const config = await testConfig();
 	config.tmux.enabled = true;
 	config.tmuxBin = fakeTmux;
+	// The fake tmux never executes the step script, so `agy` is only looked up to
+	// build the command: supply a stub so contributors without agy installed can
+	// still run this tmux-routing test.
+	config.agyBin = "/bin/sh";
 	const stepDir = join(dir, "step");
 	const result = await runStep({
 		roleName: "planner",
@@ -442,7 +516,9 @@ test("runStep (tmux) and workflowStatus route every tmux call through -L chorego
 	// The fake tmux never executes the step script, so the runner reports the
 	// dead-pane teardown; what matters is the recorded argv stream.
 	assert.equal(result.ok, false);
-	const calls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
+	const calls = readFileSync(logPath, "utf8")
+		.split("\n")
+		.filter((l) => l.trim());
 	assert.ok(calls.length > 0, "fake tmux must have been invoked");
 	for (const call of calls) {
 		assert.ok(call.startsWith("-L choregos "), `every tmux call must start with -L choregos: ${call}`);
@@ -453,6 +529,7 @@ test("runStep (tmux) and workflowStatus route every tmux call through -L chorego
 	customConfig.tmux.enabled = true;
 	customConfig.tmuxBin = fakeTmux;
 	customConfig.tmux.socket = "custom-sock";
+	customConfig.agyBin = "/bin/sh";
 	writeFileSync(logPath, "", "utf8");
 	await runStep({
 		roleName: "planner",
@@ -465,7 +542,9 @@ test("runStep (tmux) and workflowStatus route every tmux call through -L chorego
 		prompt: "test",
 		tmuxSession: "cg-socketlog2",
 	});
-	const customCalls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
+	const customCalls = readFileSync(logPath, "utf8")
+		.split("\n")
+		.filter((l) => l.trim());
 	assert.ok(customCalls.length > 0);
 	for (const call of customCalls) {
 		assert.ok(call.startsWith("-L custom-sock "), `custom tmux.socket must be respected: ${call}`);
@@ -475,11 +554,16 @@ test("runStep (tmux) and workflowStatus route every tmux call through -L chorego
 	const stateMod = await loadTs("lib/state.ts");
 	const wf = await loadTs("lib/workflow.ts");
 	writeFileSync(logPath, "", "utf8");
-	const { runDir } = await stateMod.createRun(dir, config, "socket test", "sock-1");
+	await stateMod.createRun(dir, config, "socket test", "sock-1");
 	const status = await wf.workflowStatus({ config, cwd: dir, runId: "sock-1" });
 	assert.equal(status.found, true);
-	const statusCalls = readFileSync(logPath, "utf8").split("\n").filter((l) => l.trim());
-	assert.ok(statusCalls.some((c) => c.startsWith("-L choregos list-windows")), `workflowStatus must use -L choregos: ${JSON.stringify(statusCalls)}`);
+	const statusCalls = readFileSync(logPath, "utf8")
+		.split("\n")
+		.filter((l) => l.trim());
+	assert.ok(
+		statusCalls.some((c) => c.startsWith("-L choregos list-windows")),
+		`workflowStatus must use -L choregos: ${JSON.stringify(statusCalls)}`,
+	);
 	assert.match(status.text, /tmux -L choregos attach -t '=cg-sock-1'/);
 	cleanupDir(dir);
 });

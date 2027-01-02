@@ -145,9 +145,17 @@ Notes:
 - agy headless cannot prompt for tool permissions; planner/auditor settings allow `read_file(*)` (read-only research + shell commands). Do not add write permissions for planner/auditor if you want them read-only.
 - If a role is configured as `kind: "agy"` but that role needs pi-only tools (e.g. `worker`), the `request_review` tool is unavailable; the workflow's fallback reviewer still runs.
 
+## Local verification inside the workflow
+
+Every implementation is verified by the repository's OWN configured checks, discovered at run time (nothing repository-specific is baked into this extension):
+
+- The **worker** discovers the target repository's test, lint, format-check, type-check and build commands (from `package.json` scripts, `Makefile`, `Justfile`, `pyproject.toml`, `Cargo.toml`, CI definitions or other project configuration), runs them before calling `request_review`, fixes every failure, and lists the commands plus their outcomes in the review summary and final response. After a `REJECT` it re-runs them before asking again.
+- The **fresh-context reviewer** independently discovers and re-runs those checks using read-only / check-only invocations (never modifying source files). Any failing check is grounds for `VERDICT: REJECT`, with the failing command and its errors listed in `ISSUES`.
+- The **senior auditor** repeats that verification independently, read-only, and treats failures as grounds for `REJECT` with concrete required changes.
+
 ## Tests
 
-Zero-dependency suite under `test/` (node:test + node:assert, jiti loader for `.ts` modules):
+Zero-dependency suite under `test/` (node:test + node:assert, jiti loader for `.ts` modules — resolved from `JITI_PATH`, the pi installation, or a locally installed `node_modules/jiti`):
 
 ```bash
 cd ~/.pi/agent/extensions/choregos && node --test

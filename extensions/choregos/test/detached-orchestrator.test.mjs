@@ -5,26 +5,27 @@
  * 2. Orchestrator crash detection (pane_dead under remain-on-exit) + resume
  *    via respawn-pane (session-id reuse) and fresh-session recovery.
  */
-import test, { after } from "node:test";
+
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import test, { after } from "node:test";
 import {
+	assertWorkerSessionIntact,
 	cleanupDir,
+	EXT_DIR,
+	findJitiHref,
 	isolatedTmuxEnv,
 	loadTs,
 	makeTempDir,
 	sleep,
 	testConfig,
 	waitFor,
+	workerOwnSession,
 	writeCrashingFakePi,
 	writeFakePi,
 	writeSleepingFakePi,
-	findJitiHref,
-	workerOwnSession,
-	assertWorkerSessionIntact,
-	EXT_DIR,
 } from "./helpers.mjs";
 
 // Safety guard: record the tmux session this test process was launched from
@@ -59,7 +60,10 @@ config.workflow.runsDir = ${JSON.stringify(config.workflow.runsDir)};
 config.piBin = ${JSON.stringify(fakePi)};
 config.tmux.enabled = true;
 const t0 = Date.now();
-const result = await startWorkflow({ config, cwd: ${JSON.stringify(projectDir)}, task: "detached survival test" });
+// Force detached explicitly: when this suite is itself executed by a
+// choregos orchestrator, PI_WORKFLOW_DETACHED=1 in the environment would make
+// startWorkflow silently choose inline mode.
+const result = await startWorkflow({ config, cwd: ${JSON.stringify(projectDir)}, task: "detached survival test", mode: "detached" });
 console.log(JSON.stringify({ ms: Date.now() - t0, result }));
 await new Promise(() => {}); // stay alive so the test can SIGKILL us
 `,
@@ -138,12 +142,20 @@ test("crashed orchestrator is detected as stuck and resumable (respawn + fresh)"
 	const spawned = await orch.spawnDetachedOrchestrator({ config, cwd: projectDir, runDir, state });
 	assert.equal(spawned.ok, true);
 	const orchSession = spawned.orchestratorSession;
-	assert.match(spawned.attachCommand ?? "", /^tmux -L choregos attach -t '/, `attachCommand must use the dedicated socket: ${spawned.attachCommand}`);
+	assert.match(
+		spawned.attachCommand ?? "",
+		/^tmux -L choregos attach -t '/,
+		`attachCommand must use the dedicated socket: ${spawned.attachCommand}`,
+	);
 
 	// Wait for the pane to die (remain-on-exit keeps the window with pane_dead=1).
 	const died = await waitFor(
-		() => tmuxEnv.tmux(["list-panes", "-t", spawned.tmuxWindowId ?? orchSession, "-F", "#{pane_dead}"]).stdout.trim() === "1",
-		10_000,
+		() =>
+			tmuxEnv.tmux(["list-panes", "-t", spawned.tmuxWindowId ?? orchSession, "-F", "#{pane_dead}"]).stdout.trim() ===
+			"1",
+		// Generous: pane teardown is polled through a spawned tmux client, which can
+		// take seconds under container load.
+		30_000,
 	);
 	assert.ok(died, "fake orchestrator pane should die under remain-on-exit");
 
@@ -154,7 +166,10 @@ test("crashed orchestrator is detected as stuck and resumable (respawn + fresh)"
 	assert.equal(run.health, "stuck");
 	assert.equal(run.orchestratorAlive, false);
 	assert.equal(run.canResumeOrchestrator, true);
-	assert.ok(run.reasons.some((r) => /Orchestrator exited\/missing/.test(r)), `reasons: ${run.reasons.join("; ")}`);
+	assert.ok(
+		run.reasons.some((r) => /Orchestrator exited\/missing/.test(r)),
+		`reasons: ${run.reasons.join("; ")}`,
+	);
 
 	// Swap in a sleeping fake pi so the resumed orchestrator stays alive.
 	const sleepingPi = writeSleepingFakePi(projectDir, envLog);
@@ -176,8 +191,10 @@ test("crashed orchestrator is detected as stuck and resumable (respawn + fresh)"
 
 	// Orchestrator alive again.
 	const aliveAgain = await waitFor(
-		() => tmuxEnv.tmux(["list-panes", "-t", resumed.tmuxWindowId ?? orchSession, "-F", "#{pane_dead}"]).stdout.trim() === "0",
-		10_000,
+		() =>
+			tmuxEnv.tmux(["list-panes", "-t", resumed.tmuxWindowId ?? orchSession, "-F", "#{pane_dead}"]).stdout.trim() ===
+			"0",
+		30_000,
 	);
 	assert.ok(aliveAgain, "resumed orchestrator pane must be alive");
 
@@ -250,7 +267,11 @@ test("resumeOrchestrator: recoverStep reloads state, stale orch.pid replaced, ex
 	assert.equal(resumed.ok, true, resumed.error);
 	assert.equal(resumed.runId, "resume-1", "resume result must include runId");
 	const st = await stateMod.loadState(runDir);
-	assert.equal(st.phase, "approved", "implementing must recover to approved (auditCycles=0) and the resume save must not clobber it");
+	assert.equal(
+		st.phase,
+		"approved",
+		"implementing must recover to approved (auditCycles=0) and the resume save must not clobber it",
+	);
 	assert.equal(st.activeStep, null);
 	assert.equal(st.orchestrator.resumedCount, 1);
 	assert.notEqual(st.orchestrator.pid, stalePid, "stale orch.pid must be deleted before respawn");
@@ -266,13 +287,23 @@ test("resumeOrchestrator: recoverStep reloads state, stale orch.pid replaced, ex
 	const winA = created.stdout.trim();
 	tmuxEnv.tmux(["new-window", "-d", "-t", "=orch-resume-2", "-n", "w2", "sleep 60"]);
 	state2.phase = "awaiting_plan_approval";
-	state2.orchestrator = { pid: stalePid, tmuxSession: "orch-resume-2", tmuxWindowId: winA, launchMode: "detached", resumedCount: 0 };
+	state2.orchestrator = {
+		pid: stalePid,
+		tmuxSession: "orch-resume-2",
+		tmuxWindowId: winA,
+		launchMode: "detached",
+		resumedCount: 0,
+	};
 	await stateMod.saveState(runDir2, state2);
 	tmuxEnv.tmux(["kill-window", "-t", winA]); // session survives via w2
 
 	const resumed2 = await orch.resumeOrchestrator({ config, runDir: runDir2, mode: "resume" });
 	assert.equal(resumed2.ok, true, resumed2.error);
-	assert.notEqual(resumed2.tmuxWindowId, winA, "must create a new window instead of failing on the dead recorded window");
+	assert.notEqual(
+		resumed2.tmuxWindowId,
+		winA,
+		"must create a new window instead of failing on the dead recorded window",
+	);
 	assert.equal(tmuxEnv.tmux(["has-session", "-t", "=orch-resume-2"]).status, 0);
 	const st2 = await stateMod.loadState(runDir2);
 	assert.equal(st2.orchestrator.resumedCount, 1);
@@ -283,9 +314,17 @@ test("resumeOrchestrator: recoverStep reloads state, stale orch.pid replaced, ex
 
 /** Build a discovery-compatible inventory from the real isolated tmux server. */
 function tmuxInventory(tmuxEnv) {
-	const split = (out) => out.split("\n").filter((l) => l.trim()).map((l) => l.split("\t"));
+	const split = (out) =>
+		out
+			.split("\n")
+			.filter((l) => l.trim())
+			.map((l) => l.split("\t"));
 	const sessions = split(
-		tmuxEnv.tmux(["list-sessions", "-F", "#{session_id}\t#{session_name}\t#{@wf_role}\t#{@wf_run_id}\t#{@wf_run_dir}\t#{@wf_cwd}\t#{@wf_model}"]).stdout,
+		tmuxEnv.tmux([
+			"list-sessions",
+			"-F",
+			"#{session_id}\t#{session_name}\t#{@wf_role}\t#{@wf_run_id}\t#{@wf_run_dir}\t#{@wf_cwd}\t#{@wf_model}",
+		]).stdout,
 	).map(([sessionId, name, role, runId, runDir, cwd, model]) => ({
 		sessionId,
 		name,
@@ -296,7 +335,12 @@ function tmuxInventory(tmuxEnv) {
 		wfModel: model || undefined,
 	}));
 	const panes = split(
-		tmuxEnv.tmux(["list-panes", "-a", "-F", "#{session_name}\t#{window_id}\t#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_path}\t#{window_active}"]).stdout,
+		tmuxEnv.tmux([
+			"list-panes",
+			"-a",
+			"-F",
+			"#{session_name}\t#{window_id}\t#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_path}\t#{window_active}",
+		]).stdout,
 	).map(([sessionName, windowId, paneId, paneDead, panePid, panePath, windowActive]) => ({
 		sessionName,
 		windowId,
@@ -321,7 +365,17 @@ test("recycled tmux window IDs never collide with unrelated personal sessions", 
 	const orch = await import("../lib/orchestrator.mjs");
 
 	// A personal session with a live window; capture its tmux window id (@N).
-	const created = tmuxEnv.tmux(["new-session", "-d", "-s", "personal-dev", "-n", "work", "-P", "-F", "#{window_id}\t#{pane_id}"]);
+	const created = tmuxEnv.tmux([
+		"new-session",
+		"-d",
+		"-s",
+		"personal-dev",
+		"-n",
+		"work",
+		"-P",
+		"-F",
+		"#{window_id}\t#{pane_id}",
+	]);
 	assert.equal(created.status, 0, created.stderr);
 	const [personalWin] = created.stdout.trim().split("\t");
 	assert.match(personalWin, /^@\d+$/, `expected a @N window id, got ${personalWin}`);
@@ -333,7 +387,11 @@ test("recycled tmux window IDs never collide with unrelated personal sessions", 
 	// ...but scoped to a workflow session it must NOT match (recycled @N owned by
 	// an unrelated personal session). This is the exact collision tmux produces
 	// after a server restart/reboot reassigns @N ids.
-	assert.equal(tmuxMod.paneStatus(config, personalWin, "orch-recycled"), undefined, "scoped paneStatus must reject a foreign-session window");
+	assert.equal(
+		tmuxMod.paneStatus(config, personalWin, "orch-recycled"),
+		undefined,
+		"scoped paneStatus must reject a foreign-session window",
+	);
 	assert.equal(tmuxMod.windowBelongsToSession(config, "wf-recycled", personalWin), false);
 	assert.equal(tmuxMod.windowBelongsToSession(config, "personal-dev", personalWin), true);
 
@@ -341,10 +399,19 @@ test("recycled tmux window IDs never collide with unrelated personal sessions", 
 	// and the recorded PID is dead => the orchestrator must be reported DEAD.
 	const { runDir, state } = await stateMod.createRun(projectDir, config, "recycle test", "recycle-1");
 	const deadChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
-	state.orchestrator = { pid: deadChild.pid, tmuxSession: "orch-recycle-1", tmuxWindowId: personalWin, launchMode: "detached" };
+	state.orchestrator = {
+		pid: deadChild.pid,
+		tmuxSession: "orch-recycle-1",
+		tmuxWindowId: personalWin,
+		launchMode: "detached",
+	};
 	await stateMod.saveState(runDir, state);
 	const status = orch.orchestratorStatus(config, state);
-	assert.equal(status.paneAlive, false, "a recycled window owned by another session must never count as the orchestrator pane");
+	assert.equal(
+		status.paneAlive,
+		false,
+		"a recycled window owned by another session must never count as the orchestrator pane",
+	);
 	assert.equal(status.alive, false, "dead pid + foreign window => orchestrator dead");
 
 	// --- recoverRunOnDisk(forceKillStep) must NOT kill the personal session's
@@ -372,7 +439,11 @@ test("recycled tmux window IDs never collide with unrelated personal sessions", 
 	assert.equal(recovered.ok, true, recovered.error);
 	assert.equal(recovered.phase, "approved");
 	// The personal session AND its window must survive the recovery kill.
-	assert.equal(tmuxEnv.tmux(["has-session", "-t", "=personal-dev"]).status, 0, "personal session must survive recovery");
+	assert.equal(
+		tmuxEnv.tmux(["has-session", "-t", "=personal-dev"]).status,
+		0,
+		"personal session must survive recovery",
+	);
 	const wins = tmuxEnv.tmux(["list-windows", "-t", "=personal-dev", "-F", "#{window_id}"]);
 	assert.ok(wins.stdout.includes(personalWin), `personal window ${personalWin} must survive recovery`);
 
@@ -406,8 +477,11 @@ test("Phase 0: dedicated tmux socket isolates choregos sessions from the persona
 
 	// A workflow subagent step launched via production runStep lands on -L choregos.
 	// (Quick-exiting fake pi: the step must not block this test.)
-	const { runStep, } = await loadTs("lib/runner.ts");
-	const quickPi = writeFakePi(projectDir, `echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'\n`);
+	const { runStep } = await loadTs("lib/runner.ts");
+	const quickPi = writeFakePi(
+		projectDir,
+		`echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"stopReason":"stop"}}'\n`,
+	);
 	config.piBin = quickPi;
 	// Keep the run session alive after the pane exits so the inventory check
 	// below can see it (default tmux destroys a session when its last pane dies).
@@ -432,7 +506,10 @@ test("Phase 0: dedicated tmux socket isolates choregos sessions from the persona
 	const names = inventory.sessions.map((s) => s.name);
 	assert.ok(names.includes("orch-sock-iso-1"), `choregos sessions expected: ${names.join(",")}`);
 	assert.ok(names.includes(state.tmuxSession ?? ""), `run session expected: ${names.join(",")}`);
-	assert.ok(!names.includes("personal-dev"), "the personal default-socket session must NEVER appear in the choregos inventory");
+	assert.ok(
+		!names.includes("personal-dev"),
+		"the personal default-socket session must NEVER appear in the choregos inventory",
+	);
 
 	// The raw choregos server agrees.
 	const listSockets = tmuxEnv.tmux(["list-sessions", "-F", "#{session_name}"]);
@@ -495,9 +572,17 @@ test("formatAttachCommand works verbatim under /bin/zsh against the real isolate
 
 	// Exact-match semantics on the real server: '==eq-demo' matches literal "=eq-demo",
 	// '=cg-demo' matches exactly, and the prefix '=cg-dem' must NOT match.
-	assert.equal(tmuxEnv.tmux(["has-session", "-t", "==eq-demo"]).status, 0, "'==eq-demo' must exact-match the literal '=eq-demo' session");
+	assert.equal(
+		tmuxEnv.tmux(["has-session", "-t", "==eq-demo"]).status,
+		0,
+		"'==eq-demo' must exact-match the literal '=eq-demo' session",
+	);
 	assert.equal(tmuxEnv.tmux(["has-session", "-t", "=cg-demo"]).status, 0, "'=cg-demo' must exact-match 'cg-demo'");
-	assert.notEqual(tmuxEnv.tmux(["has-session", "-t", "=cg-dem"]).status, 0, "'=cg-dem' must NOT prefix-match 'cg-demo'");
+	assert.notEqual(
+		tmuxEnv.tmux(["has-session", "-t", "=cg-dem"]).status,
+		0,
+		"'=cg-dem' must NOT prefix-match 'cg-demo'",
+	);
 
 	// workflowStatus prints single-quoted dedicated-socket attach hints.
 	const stateMod = await loadTs("lib/state.ts");
@@ -511,8 +596,16 @@ test("formatAttachCommand works verbatim under /bin/zsh against the real isolate
 	await stateMod.saveState(runDir, state);
 	const status = await wf.workflowStatus({ config, cwd: projectDir, runId: "quote-1" });
 	assert.equal(status.found, true);
-	assert.match(status.text, /tmux -L choregos attach -t '=orch-quote-1'/, `orchestrator hint must be single-quoted: ${status.text}`);
-	assert.match(status.text, new RegExp(`tmux -L choregos attach -t '=${state.tmuxSession.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`), `run-session hint must be single-quoted: ${status.text}`);
+	assert.match(
+		status.text,
+		/tmux -L choregos attach -t '=orch-quote-1'/,
+		`orchestrator hint must be single-quoted: ${status.text}`,
+	);
+	assert.match(
+		status.text,
+		new RegExp(`tmux -L choregos attach -t '=${state.tmuxSession.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`),
+		`run-session hint must be single-quoted: ${status.text}`,
+	);
 
 	cleanupDir(projectDir);
 	cleanupDir(runsBase);

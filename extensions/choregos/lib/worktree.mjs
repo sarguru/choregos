@@ -17,7 +17,16 @@
  * `.gitignore`.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	rmdirSync,
+	writeFileSync,
+} from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve as pathResolve } from "node:path";
 import { expandHome } from "./config-core.mjs";
@@ -29,10 +38,14 @@ import { assertInsideRoot, isSafeRunId, nowIso, projectKeyFor } from "./state-co
  * external pagers, or external diff drivers.
  */
 export const SAFE_GIT_FLAGS = [
-	"-c", "core.fsmonitor=false",
-	"-c", "core.hooksPath=/dev/null",
-	"-c", "core.pager=cat",
-	"-c", "diff.external=",
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"core.hooksPath=/dev/null",
+	"-c",
+	"core.pager=cat",
+	"-c",
+	"diff.external=",
 ];
 
 /** Defaults mirrored by lib/config-core.mjs defaultConfig().workspace. */
@@ -60,7 +73,13 @@ function hasUnsafeSegments(value) {
 
 /** Validate a git ref-ish string (no .., //, trailing / or ., no .lock). */
 function isUnsafeRef(value) {
-	return value.includes("..") || value.includes("//") || value.endsWith("/") || value.endsWith(".") || value.endsWith(".lock");
+	return (
+		value.includes("..") ||
+		value.includes("//") ||
+		value.endsWith("/") ||
+		value.endsWith(".") ||
+		value.endsWith(".lock")
+	);
 }
 
 /** Run git with SAFE_GIT_FLAGS (never via a shell; argv only). */
@@ -172,7 +191,8 @@ function sanitizeRefSegment(value) {
 
 /** Candidate branch name `choregos/<runId>-<slug>` (or `choregos/<runId>`). */
 export function buildBranchName({ prefix, runId, slug } = {}) {
-	const p = String(prefix || WORKSPACE_DEFAULTS.branchPrefix).replace(/^\/+|\/+$/g, "") || WORKSPACE_DEFAULTS.branchPrefix;
+	const p =
+		String(prefix || WORKSPACE_DEFAULTS.branchPrefix).replace(/^\/+|\/+$/g, "") || WORKSPACE_DEFAULTS.branchPrefix;
 	const id = sanitizeRefSegment(runId);
 	if (!id) return "";
 	const s = slugifyForBranch(slug);
@@ -233,7 +253,10 @@ export function resolveBaseRef(repoRoot, remoteName, targetBranch) {
 		return { baseRef: "HEAD", baseCommit: sha };
 	}
 	const localSha = gitText(["rev-parse", "--verify", "--quiet", `refs/heads/${targetBranch}^{commit}`], repoRoot);
-	const remoteSha = gitText(["rev-parse", "--verify", "--quiet", `refs/remotes/${remoteName}/${targetBranch}^{commit}`], repoRoot);
+	const remoteSha = gitText(
+		["rev-parse", "--verify", "--quiet", `refs/remotes/${remoteName}/${targetBranch}^{commit}`],
+		repoRoot,
+	);
 	if (localSha && remoteSha) {
 		const ancestor = git(["merge-base", "--is-ancestor", localSha, remoteSha], repoRoot);
 		if (localSha !== remoteSha && ancestor.status === 0) {
@@ -307,8 +330,10 @@ export function validateWorktreesBase(repoRoot, config) {
 	const raw = String(config?.workspace?.worktreesDir || WORKSPACE_DEFAULTS.worktreesDir);
 	const baseDir = worktreesBaseDir(repoRoot, config);
 	if (isRelativePath(raw)) {
-		if (!assertInsideRoot(repoRoot, baseDir)) return { ok: false, error: `Worktrees directory ${baseDir} resolves outside ${repoRoot}` };
-		if (pathResolve(baseDir) === pathResolve(repoRoot)) return { ok: false, error: "Refusing to use the repository root as the worktrees directory" };
+		if (!assertInsideRoot(repoRoot, baseDir))
+			return { ok: false, error: `Worktrees directory ${baseDir} resolves outside ${repoRoot}` };
+		if (pathResolve(baseDir) === pathResolve(repoRoot))
+			return { ok: false, error: "Refusing to use the repository root as the worktrees directory" };
 		const err = assertNoSymlinkChain(repoRoot, baseDir);
 		return err ? { ok: false, error: err } : { ok: true, baseDir, kind: "repo-local" };
 	}
@@ -318,7 +343,8 @@ export function validateWorktreesBase(repoRoot, config) {
 	if (err) return { ok: false, error: err };
 	const realBase = safeRealpath(baseDir);
 	const realRepo = safeRealpath(repoRoot);
-	if (realBase && realRepo && realBase === realRepo) return { ok: false, error: "Refusing to use the repository as its own worktrees root" };
+	if (realBase && realRepo && realBase === realRepo)
+		return { ok: false, error: "Refusing to use the repository as its own worktrees root" };
 	return { ok: true, baseDir, kind: "external", externalRoot: extRoot };
 }
 
@@ -328,8 +354,10 @@ export function validateWorktreesBase(repoRoot, config) {
  * the target (dangling included), and realpath containment.
  */
 function validateWorktreeTarget(baseDir, repoRoot, target) {
-	if (!assertInsideRoot(baseDir, target)) return `Refusing to use ${target}: it is outside the worktrees directory ${baseDir}`;
-	if (pathResolve(target) === pathResolve(baseDir)) return "Refusing to use the worktrees base directory as a run worktree";
+	if (!assertInsideRoot(baseDir, target))
+		return `Refusing to use ${target}: it is outside the worktrees directory ${baseDir}`;
+	if (pathResolve(target) === pathResolve(baseDir))
+		return "Refusing to use the worktrees base directory as a run worktree";
 	if (pathResolve(target) === pathResolve(repoRoot)) return "Refusing to use the repository root as a run worktree";
 	let st;
 	try {
@@ -342,7 +370,8 @@ function validateWorktreeTarget(baseDir, repoRoot, target) {
 	if (st.isSymbolicLink()) return `Refusing to use symlink path ${target}`;
 	const realBase = safeRealpath(baseDir) ?? pathResolve(baseDir);
 	const realTarget = safeRealpath(target);
-	if (realTarget && !assertInsideRoot(realBase, realTarget)) return `Refusing to use ${target}: it resolves outside ${baseDir}`;
+	if (realTarget && !assertInsideRoot(realBase, realTarget))
+		return `Refusing to use ${target}: it resolves outside ${baseDir}`;
 	const realRepo = safeRealpath(repoRoot);
 	if (realTarget && (realTarget === realBase || (realRepo && realTarget === realRepo))) {
 		return "Refusing to use the worktrees base directory or the repository root as a run worktree";
@@ -367,26 +396,41 @@ export function inspectGitRepo(cwd, config, explicitBaseBranch) {
 	if (!repoRoot) return { isGit: false, remoteName };
 
 	const hasRemote = git(["remote", "get-url", remoteName], repoRoot).status === 0;
-	const configuredDefault = typeof config?.workspace?.defaultBranch === "string" ? config.workspace.defaultBranch.trim() : "";
+	const configuredDefault =
+		typeof config?.workspace?.defaultBranch === "string" ? config.workspace.defaultBranch.trim() : "";
 	const defaultBranch = detectDefaultBranch(repoRoot, remoteName, configuredDefault);
 
 	// An explicit base branch is an intentional override; anything else ALWAYS
 	// starts from the repo's default branch (never the user's current branch).
 	const explicit = typeof explicitBaseBranch === "string" && explicitBaseBranch.trim() ? explicitBaseBranch.trim() : "";
 	if (explicit && (!SAFE_REF_RE.test(explicit) || isUnsafeRef(explicit))) {
-		return { isGit: true, repoRoot, remoteName, hasRemote, error: `Invalid base branch "${explicit}": must match ${SAFE_REF_RE} with no "..", "//", trailing "/" or ".", and not ending in ".lock".` };
+		return {
+			isGit: true,
+			repoRoot,
+			remoteName,
+			hasRemote,
+			error: `Invalid base branch "${explicit}": must match ${SAFE_REF_RE} with no "..", "//", trailing "/" or ".", and not ending in ".lock".`,
+		};
 	}
 	const targetBranch = explicit || defaultBranch;
 
 	let resolved;
 	if (explicit) {
-		const asRef = refExists(repoRoot, `refs/heads/${targetBranch}`) || refExists(repoRoot, `refs/remotes/${remoteName}/${targetBranch}`);
+		const asRef =
+			refExists(repoRoot, `refs/heads/${targetBranch}`) ||
+			refExists(repoRoot, `refs/remotes/${remoteName}/${targetBranch}`);
 		if (!asRef) {
 			// An explicit base may also be a raw commit/sha or tag.
 			const direct = gitText(["rev-parse", "--verify", "--quiet", `${targetBranch}^{commit}`], repoRoot);
 			if (!direct) {
 				return {
-					isGit: true, repoRoot, remoteName, hasRemote, defaultBranch, targetBranch, prBaseBranch: targetBranch,
+					isGit: true,
+					repoRoot,
+					remoteName,
+					hasRemote,
+					defaultBranch,
+					targetBranch,
+					prBaseBranch: targetBranch,
 					error: `Explicit base branch "${explicit}" does not resolve to any local or remote-tracking ref.`,
 				};
 			}
@@ -455,7 +499,8 @@ export function ensureWorktreeExcluded(repoRoot, worktreesBase) {
 	if (!assertInsideRoot(repoRoot, worktreesBase)) return { ok: false, skipped: true, reason: "outside_repo" };
 	const relBase = relative(repoRoot, worktreesBase).split("\\").join("/");
 	if (!relBase) return { ok: false, skipped: true, reason: "repo_root" };
-	const pattern = relBase === ".choregos" || relBase.startsWith(".choregos/") ? ".choregos/" : `${relBase.replace(/\/+$/, "")}/`;
+	const pattern =
+		relBase === ".choregos" || relBase.startsWith(".choregos/") ? ".choregos/" : `${relBase.replace(/\/+$/, "")}/`;
 	// Already ignored (.gitignore, info/exclude, or a global gitignore)?
 	if (git(["check-ignore", "-q", pattern], repoRoot).status === 0) return { ok: true, skipped: true, pattern };
 	const gitPath = gitText(["rev-parse", "--git-path", "info/exclude"], repoRoot);
@@ -519,7 +564,11 @@ function reattachWorktree({ config, existing }) {
 	try {
 		st = lstatSync(worktreePath);
 	} catch (error) {
-		if (!isMissing(error)) return { ok: false, error: `Cannot inspect ${worktreePath}: ${error instanceof Error ? error.message : String(error)}` };
+		if (!isMissing(error))
+			return {
+				ok: false,
+				error: `Cannot inspect ${worktreePath}: ${error instanceof Error ? error.message : String(error)}`,
+			};
 	}
 	if (st?.isSymbolicLink()) return { ok: false, error: `Refusing to re-attach at symlink path ${worktreePath}` };
 	if (st?.isDirectory() && existsSync(join(worktreePath, ".git"))) {
@@ -541,7 +590,11 @@ function reattachWorktree({ config, existing }) {
 	mkdirSync(dirname(worktreePath), { recursive: true });
 	git(["worktree", "prune"], repoRoot);
 	const added = git(["worktree", "add", worktreePath, existing.branch], repoRoot);
-	if (added.status !== 0) return { ok: false, error: `git worktree add failed: ${String(added.stderr || added.stdout || "unknown error").trim()}` };
+	if (added.status !== 0)
+		return {
+			ok: false,
+			error: `git worktree add failed: ${String(added.stderr || added.stdout || "unknown error").trim()}`,
+		};
 	const ws = { ...existing };
 	delete ws.removedAt;
 	return { ok: true, workspace: ws, reused: true };
@@ -572,7 +625,17 @@ export function ensureRunWorktree({ config, cwd, runDir, state, baseBranch } = {
 		const insp = inspectGitRepo(cwd, config);
 		return {
 			ok: true,
-			workspace: inplaceMeta("disabled_by_config", insp.isGit ? { repoRoot: insp.repoRoot, defaultBranch: insp.defaultBranch, remoteName: insp.remoteName, hasRemote: insp.hasRemote } : {}),
+			workspace: inplaceMeta(
+				"disabled_by_config",
+				insp.isGit
+					? {
+							repoRoot: insp.repoRoot,
+							defaultBranch: insp.defaultBranch,
+							remoteName: insp.remoteName,
+							hasRemote: insp.hasRemote,
+						}
+					: {},
+			),
 		};
 	}
 
@@ -580,7 +643,15 @@ export function ensureRunWorktree({ config, cwd, runDir, state, baseBranch } = {
 	if (!insp.isGit) return { ok: true, workspace: inplaceMeta("not_a_git_repo") };
 	if (insp.error && !insp.baseCommit) return { ok: false, error: insp.error };
 	if (insp.unborn || !insp.baseCommit) {
-		return { ok: true, workspace: inplaceMeta("unborn_head", { repoRoot: insp.repoRoot, defaultBranch: insp.defaultBranch, remoteName: insp.remoteName, hasRemote: insp.hasRemote }) };
+		return {
+			ok: true,
+			workspace: inplaceMeta("unborn_head", {
+				repoRoot: insp.repoRoot,
+				defaultBranch: insp.defaultBranch,
+				remoteName: insp.remoteName,
+				hasRemote: insp.hasRemote,
+			}),
+		};
 	}
 
 	const repoRoot = insp.repoRoot;
@@ -609,15 +680,29 @@ export function ensureRunWorktree({ config, cwd, runDir, state, baseBranch } = {
 		try {
 			st = lstatSync(worktreePath);
 		} catch (error) {
-			return { ok: false, error: `Cannot inspect existing worktree path ${worktreePath}: ${error instanceof Error ? error.message : String(error)}` };
+			return {
+				ok: false,
+				error: `Cannot inspect existing worktree path ${worktreePath}: ${error instanceof Error ? error.message : String(error)}`,
+			};
 		}
-		if (st.isSymbolicLink()) return { ok: false, error: `Refusing to create a worktree at symlink path ${worktreePath}` };
+		if (st.isSymbolicLink())
+			return { ok: false, error: `Refusing to create a worktree at symlink path ${worktreePath}` };
 		if (st.isDirectory() && existsSync(join(worktreePath, ".git"))) {
 			// Adopt the branch actually checked out in that worktree (never a full
 			// `refs/heads/...` ref), so the finalize protocol always has a valid
 			// branch name even if the run state was not marked isolated.
 			const checkedOut = gitText(["-C", worktreePath, "branch", "--show-current"], repoRoot);
-			const branch = existing?.branch || checkedOut || uniqueBranchName(repoRoot, buildBranchName({ prefix: config?.workspace?.branchPrefix || WORKSPACE_DEFAULTS.branchPrefix, runId: state.runId, slug: resolveBranchSlug({ runDir, state }) }));
+			const branch =
+				existing?.branch ||
+				checkedOut ||
+				uniqueBranchName(
+					repoRoot,
+					buildBranchName({
+						prefix: config?.workspace?.branchPrefix || WORKSPACE_DEFAULTS.branchPrefix,
+						runId: state.runId,
+						slug: resolveBranchSlug({ runDir, state }),
+					}),
+				);
 			// Same subdirectory fallback as the post-`git worktree add` path: only
 			// keep relSubdir when it actually exists in this worktree.
 			const hasSubdir = Boolean(relSubdir) && existsSync(tentativeWorkCwd);
@@ -639,7 +724,10 @@ export function ensureRunWorktree({ config, cwd, runDir, state, baseBranch } = {
 			try {
 				rmdirSync(worktreePath);
 			} catch (error) {
-				return { ok: false, error: `Cannot clear leftover empty directory ${worktreePath}: ${error instanceof Error ? error.message : String(error)}` };
+				return {
+					ok: false,
+					error: `Cannot clear leftover empty directory ${worktreePath}: ${error instanceof Error ? error.message : String(error)}`,
+				};
 			}
 		} else {
 			return {
@@ -650,14 +738,21 @@ export function ensureRunWorktree({ config, cwd, runDir, state, baseBranch } = {
 	}
 
 	const slug = resolveBranchSlug({ runDir, state });
-	const candidate = buildBranchName({ prefix: config?.workspace?.branchPrefix || WORKSPACE_DEFAULTS.branchPrefix, runId: state.runId, slug });
+	const candidate = buildBranchName({
+		prefix: config?.workspace?.branchPrefix || WORKSPACE_DEFAULTS.branchPrefix,
+		runId: state.runId,
+		slug,
+	});
 	if (!candidate) return { ok: false, error: "Cannot derive a feature branch name for this run" };
 	const branch = uniqueBranchName(repoRoot, candidate);
 
 	mkdirSync(dirname(worktreePath), { recursive: true });
 	const added = git(["worktree", "add", "-b", branch, worktreePath, insp.baseCommit], repoRoot);
 	if (added.status !== 0) {
-		return { ok: false, error: `git worktree add failed: ${String(added.stderr || added.stdout || "unknown error").trim()}` };
+		return {
+			ok: false,
+			error: `git worktree add failed: ${String(added.stderr || added.stdout || "unknown error").trim()}`,
+		};
 	}
 	// AFTER creating the worktree, check if the subdirectory exists. If it does NOT exist
 	// on the base branch (e.g., created on a feature branch), fall back to worktree root.
@@ -671,7 +766,18 @@ export function ensureRunWorktree({ config, cwd, runDir, state, baseBranch } = {
 			effectiveWorkCwd = worktreePath;
 		}
 	}
-	return { ok: true, workspace: buildMeta({ insp, repoRoot, worktreePath, workCwd: effectiveWorkCwd, relSubdir: effectiveRelSubdir, branch }), created: true };
+	return {
+		ok: true,
+		workspace: buildMeta({
+			insp,
+			repoRoot,
+			worktreePath,
+			workCwd: effectiveWorkCwd,
+			relSubdir: effectiveRelSubdir,
+			branch,
+		}),
+		created: true,
+	};
 }
 
 /**
@@ -683,7 +789,7 @@ export function removeRunWorktree({ config, state, force = false, policy } = {})
 	// `cleanupOnAbort: "never"` (the default) must NOT report a bogus
 	// `worktree_kept: policy_never` outcome.
 	const ws = state?.workspace;
-	if (!ws || ws.isolated !== true || !ws.worktreePath || !ws.repoRoot) {
+	if (ws?.isolated !== true || !ws.worktreePath || !ws.repoRoot) {
 		return { ok: true, removed: false, skipped: true, reason: "no_worktree" };
 	}
 	const effective = force === true ? "force" : (policy ?? config?.workspace?.cleanupOnAbort ?? "never");
@@ -698,7 +804,6 @@ export function removeRunWorktree({ config, state, force = false, policy } = {})
 	// a tampered state.json or symlinked parent can never delete unrelated files.
 	const targetError = validateWorktreeTarget(baseDir, repoRoot, target);
 	if (targetError) return { ok: false, error: `Refusing to remove ${target}: ${targetError}` };
-	const targetExists = existsSync(target);
 
 	if (!existsSync(repoRoot)) {
 		// Repo is gone: nothing to prune, and never delete the directory ourselves.
@@ -707,7 +812,10 @@ export function removeRunWorktree({ config, state, force = false, policy } = {})
 	if (existsSync(target)) {
 		const removed = git(["worktree", "remove", "--force", target], repoRoot);
 		if (removed.status !== 0 && existsSync(target)) {
-			return { ok: false, error: `git worktree remove failed: ${String(removed.stderr || removed.stdout || "unknown error").trim()}` };
+			return {
+				ok: false,
+				error: `git worktree remove failed: ${String(removed.stderr || removed.stdout || "unknown error").trim()}`,
+			};
 		}
 	}
 	git(["worktree", "prune"], repoRoot);
@@ -740,9 +848,10 @@ export function formatWorkspaceLine(workspace) {
 /** Compact warning text when the main checkout differs from the run's base. */
 export function workspaceDivergenceWarning(workspace) {
 	const ws = workspace;
-	if (!ws || !ws.isolated) return null;
+	if (!ws?.isolated) return null;
 	const parts = [];
-	if (ws.mainBranchDiverged && ws.mainHeadBranch) parts.push(`main checkout is on "${ws.mainHeadBranch}" (not the run base ${ws.defaultBranch ?? "?"})`);
+	if (ws.mainBranchDiverged && ws.mainHeadBranch)
+		parts.push(`main checkout is on "${ws.mainHeadBranch}" (not the run base ${ws.defaultBranch ?? "?"})`);
 	if (ws.dirtyMain) parts.push("main checkout had uncommitted changes");
 	if (!parts.length) return null;
 	return `Note: ${parts.join(" and ")}. The worktree always starts from ${ws.baseRef ?? ws.defaultBranch ?? "the default branch"}; unmerged/uncommitted work in your main checkout is NOT part of this run.`;

@@ -13,11 +13,10 @@
  */
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { homedir } from "node:os";
 import { findBinary } from "./config-core.mjs";
-import { removeRunWorktree } from "./worktree.mjs";
 import {
 	isProcessAlive,
 	isSafeRunId,
@@ -26,7 +25,6 @@ import {
 	recordHistory,
 	sanitizeTmuxName,
 	saveState,
-	writeFileAtomic,
 } from "./state-core.mjs";
 import {
 	formatAttachCommand,
@@ -43,6 +41,7 @@ import {
 	tmuxRun,
 	windowBelongsToSession,
 } from "./tmux.mjs";
+import { removeRunWorktree } from "./worktree.mjs";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 export const EXTENSION_DIR = resolve(THIS_DIR, "..");
@@ -86,7 +85,12 @@ function resolvePiBin(config) {
 }
 
 function orchestratorModel(config, override) {
-	return override || config?.roles?.orchestrator?.model || process.env.WF_ORCHESTRATOR_MODEL || "deepseek-direct/deepseek-flash";
+	return (
+		override ||
+		config?.roles?.orchestrator?.model ||
+		process.env.WF_ORCHESTRATOR_MODEL ||
+		"deepseek-direct/deepseek-flash"
+	);
 }
 
 function piExtraArgs(config) {
@@ -136,7 +140,17 @@ function locatePane(config, paneId) {
 	return undefined;
 }
 
-function buildOrchestratorScript({ runDir, runId, orchSession, promptFile, piBin, model, sessionId, sessionDir, extraArgs }) {
+function buildOrchestratorScript({
+	runDir,
+	runId,
+	orchSession,
+	promptFile,
+	piBin,
+	model,
+	sessionId,
+	sessionDir,
+	extraArgs,
+}) {
 	const orchDir = orchestratorDir(runDir);
 	return `#!/bin/bash
 # Detached choregos orchestrator (run ${runId}).
@@ -159,13 +173,24 @@ exec ${shQuote(piBin)} --model ${shQuote(model)} --session-dir ${shQuote(session
  * The tmux server daemonizes the session PTY in its own process tree, so the
  * orchestrator inherits zero file descriptors, pipes, or TTYs from the caller.
  */
-export async function spawnDetachedOrchestrator({ config, cwd, runDir, state, model: modelOverride, sessionNameOverride, hints } = {}) {
+export async function spawnDetachedOrchestrator({
+	config,
+	cwd,
+	runDir,
+	state,
+	model: modelOverride,
+	sessionNameOverride,
+	hints,
+} = {}) {
 	if (!state || !isSafeRunId(state.runId)) throw new Error("spawnDetachedOrchestrator: invalid run state");
-	const tmuxBin = resolveTmuxBin(config); // throws clearly when tmux is unavailable
+	resolveTmuxBin(config); // throws clearly when tmux is unavailable (fail fast before any side effects)
 	const orchDir = orchestratorDir(runDir);
 	await mkdir(orchDir, { recursive: true });
 	const sessionDir = join(orchDir, "pi-sessions");
-	const orchSession = sessionNameOverride && isValidSession(sessionNameOverride) ? sessionNameOverride : orchestratorSessionName(config, state.runId);
+	const orchSession =
+		sessionNameOverride && isValidSession(sessionNameOverride)
+			? sessionNameOverride
+			: orchestratorSessionName(config, state.runId);
 	const sessionId = `orch-${state.runId}`;
 	const model = orchestratorModel(config, modelOverride);
 	const piBin = resolvePiBin(config);
@@ -193,7 +218,17 @@ export async function spawnDetachedOrchestrator({ config, cwd, runDir, state, mo
 	const scriptFile = join(orchDir, "run.sh");
 	await writeFile(
 		scriptFile,
-		buildOrchestratorScript({ runDir, runId: state.runId, orchSession, promptFile, piBin, model, sessionId, sessionDir, extraArgs: piExtraArgs(config) }),
+		buildOrchestratorScript({
+			runDir,
+			runId: state.runId,
+			orchSession,
+			promptFile,
+			piBin,
+			model,
+			sessionId,
+			sessionDir,
+			extraArgs: piExtraArgs(config),
+		}),
 		"utf8",
 	);
 	await writeFile(join(orchDir, "run.sh.env"), `PI_WORKFLOW_DETACHED=1\nPI_WORKFLOW_RUN_ID=${state.runId}\n`, "utf8");
@@ -213,12 +248,24 @@ export async function spawnDetachedOrchestrator({ config, cwd, runDir, state, mo
 		"#{window_id}\t#{pane_id}",
 		"bash",
 		scriptFile,
+		// Chain remain-on-exit INTO the same tmux invocation: a pane command that
+		// exits immediately (e.g. a crashed orchestrator) would otherwise destroy the
+		// only window — and with it the whole server — before a separate set-option
+		// client call could apply the option (race, amplified under load).
+		";",
+		"set-option",
+		"-w",
+		"-t",
+		orchSession,
+		"remain-on-exit",
+		"on",
 	]);
 	if (res.status !== 0) {
-		throw new Error(`tmux new-session failed for orchestrator ${orchSession}: ${(res.stderr || res.error?.message || "unknown error").trim()}`);
+		throw new Error(
+			`tmux new-session failed for orchestrator ${orchSession}: ${(res.stderr || res.error?.message || "unknown error").trim()}`,
+		);
 	}
 	const [windowId, paneId] = (res.stdout || "").trim().split("\t");
-	tmuxRun(config, ["set-option", "-w", "-t", windowId || orchSession, "remain-on-exit", "on"]);
 	tagTmuxSession(config, orchSession, {
 		"@wf_role": "orchestrator",
 		"@wf_run_id": state.runId,
@@ -277,8 +324,12 @@ export function orchestratorStatus(config, state) {
 		}
 	}
 	const pidAlive = isProcessAlive(orch.pid);
+	// When tmux has a verdict on the recorded pane (paneDead !== null) it is
+	// DECISIVE: OS pids get reused by unrelated processes under load, so a
+	// recycled pid must never report a verifiably dead orchestrator pane as
+	// alive. The pid check remains the signal when no pane verdict exists.
 	return {
-		alive: paneAlive || pidAlive,
+		alive: paneDead === null ? pidAlive : paneAlive,
 		paneAlive,
 		paneDead,
 		pidAlive,
@@ -356,14 +407,16 @@ export async function resumeOrchestrator({
 		`You are the orchestrator of workflow run **${state.runId}**, ${mode === "resume" ? "resuming your previous conversation" : "starting a fresh conversation"} after ${status.alive ? "a forced restart" : "the previous orchestrator exited or became unreachable"}.`,
 		"",
 		`Current persisted phase: **${state.phase}**`,
-		state.activeStep ? `There is an active subagent step: ${state.activeStep.roleName} (${state.activeStep.stepId}) in window ${state.activeStep.tmuxWindow ?? state.activeStep.tmuxWindowId ?? "?"}.` : "No active subagent step is recorded.",
+		state.activeStep
+			? `There is an active subagent step: ${state.activeStep.roleName} (${state.activeStep.stepId}) in window ${state.activeStep.tmuxWindow ?? state.activeStep.tmuxWindowId ?? "?"}.`
+			: "No active subagent step is recorded.",
 		"",
 		`FIRST call \`workflow_status\` with run_id "${state.runId}" to reload the persisted state, then continue driving the workflow from that phase:`,
 		"- awaiting_plan_approval -> present the plan and wait for my approval/feedback",
 		"- approved / changes_requested -> workflow_implement, then workflow_audit",
 		"- implemented -> workflow_audit",
 		"- planning / implementing / auditing -> a step was interrupted; use workflow_recover if needed, then continue",
-		"- done -> the auditor already APPROVED: commit inside the run's worktree with a clear \"why\" message (no Choregos-Run trailer), push the branch, and open a DRAFT pull request against the default branch. Do this automatically without asking me; never mark the PR ready or merge it (that is my job), and keep the worktree on disk.",
+		'- done -> the auditor already APPROVED: commit inside the run\'s worktree with a clear "why" message (no Choregos-Run trailer), push the branch, and open a DRAFT pull request against the default branch. Do this automatically without asking me; never mark the PR ready or merge it (that is my job), and keep the worktree on disk.',
 		"",
 		"Never bypass loop limits or approve the plan on my behalf.",
 	];
@@ -371,12 +424,23 @@ export async function resumeOrchestrator({
 	await writeFile(resumePromptFile, resumePromptLines.join("\n"), "utf8");
 
 	const resumeScriptFile = join(orchDir, "run-resume.sh");
-	const orchSession = state.orchestrator?.tmuxSession && isValidSession(state.orchestrator.tmuxSession)
-		? state.orchestrator.tmuxSession
-		: orchestratorSessionName(config, state.runId);
+	const orchSession =
+		state.orchestrator?.tmuxSession && isValidSession(state.orchestrator.tmuxSession)
+			? state.orchestrator.tmuxSession
+			: orchestratorSessionName(config, state.runId);
 	await writeFile(
 		resumeScriptFile,
-		buildOrchestratorScript({ runDir, runId: state.runId, orchSession, promptFile: resumePromptFile, piBin, model, sessionId, sessionDir, extraArgs: piExtraArgs(config) }),
+		buildOrchestratorScript({
+			runDir,
+			runId: state.runId,
+			orchSession,
+			promptFile: resumePromptFile,
+			piBin,
+			model,
+			sessionId,
+			sessionDir,
+			extraArgs: piExtraArgs(config),
+		}),
 		"utf8",
 	);
 	await import("node:fs/promises").then(({ chmod }) => chmod(resumeScriptFile, 0o755));
@@ -387,9 +451,10 @@ export async function resumeOrchestrator({
 	// Delete any stale orch.pid BEFORE spawning so the pid read below can never
 	// pick up the previous (dead) orchestrator's PID.
 	await rm(join(orchDir, "orch.pid"), { force: true }).catch(() => {});
-	const existingPane = state.orchestrator?.tmuxWindowId && isValidWindow(state.orchestrator.tmuxWindowId)
-		? paneStatus(config, state.orchestrator.tmuxWindowId, state.orchestrator.tmuxSession)
-		: undefined;
+	const existingPane =
+		state.orchestrator?.tmuxWindowId && isValidWindow(state.orchestrator.tmuxWindowId)
+			? paneStatus(config, state.orchestrator.tmuxWindowId, state.orchestrator.tmuxSession)
+			: undefined;
 	const sessionExists = isValidSession(orchSession) && hasSession(config, orchSession);
 
 	if (sessionExists) {
@@ -406,20 +471,68 @@ export async function resumeOrchestrator({
 			windowId = loc?.windowId;
 			paneId = targetPane;
 		} else {
-			const created = tmuxRun(config, ["new-window", "-d", "-t", `=${orchSession}`, "-n", "orchestrator-resumed", "-c", cwd, "-P", "-F", "#{window_id}\t#{pane_id}", "bash", resumeScriptFile]);
+			const created = tmuxRun(config, [
+				"new-window",
+				"-d",
+				"-t",
+				`=${orchSession}`,
+				"-n",
+				"orchestrator-resumed",
+				"-c",
+				cwd,
+				"-P",
+				"-F",
+				"#{window_id}\t#{pane_id}",
+				"bash",
+				resumeScriptFile,
+				// Chain remain-on-exit into the same invocation (see spawnDetachedOrchestrator).
+				";",
+				"set-option",
+				"-w",
+				"-t",
+				orchSession,
+				"remain-on-exit",
+				"on",
+			]);
 			if (created.status !== 0) {
-				return { ok: false, error: `tmux new-window failed for resumed orchestrator ${orchSession}: ${(created.stderr || "").trim()}` };
+				return {
+					ok: false,
+					error: `tmux new-window failed for resumed orchestrator ${orchSession}: ${(created.stderr || "").trim()}`,
+				};
 			}
 			[windowId, paneId] = (created.stdout || "").trim().split("\t");
-			tmuxRun(config, ["set-option", "-w", "-t", windowId || orchSession, "remain-on-exit", "on"]);
 		}
 	} else {
-		const created = tmuxRun(config, ["new-session", "-d", "-s", orchSession, "-n", "orchestrator", "-c", cwd, "-P", "-F", "#{window_id}\t#{pane_id}", "bash", resumeScriptFile]);
+		const created = tmuxRun(config, [
+			"new-session",
+			"-d",
+			"-s",
+			orchSession,
+			"-n",
+			"orchestrator",
+			"-c",
+			cwd,
+			"-P",
+			"-F",
+			"#{window_id}\t#{pane_id}",
+			"bash",
+			resumeScriptFile,
+			// Chain remain-on-exit into the same invocation (see spawnDetachedOrchestrator).
+			";",
+			"set-option",
+			"-w",
+			"-t",
+			orchSession,
+			"remain-on-exit",
+			"on",
+		]);
 		if (created.status !== 0) {
-			return { ok: false, error: `tmux new-session failed for resumed orchestrator ${orchSession}: ${(created.stderr || "").trim()}` };
+			return {
+				ok: false,
+				error: `tmux new-session failed for resumed orchestrator ${orchSession}: ${(created.stderr || "").trim()}`,
+			};
 		}
 		[windowId, paneId] = (created.stdout || "").trim().split("\t");
-		tmuxRun(config, ["set-option", "-w", "-t", windowId || orchSession, "remain-on-exit", "on"]);
 	}
 	tagTmuxSession(config, orchSession, {
 		"@wf_role": "orchestrator",
@@ -449,7 +562,12 @@ export async function resumeOrchestrator({
 		resumedCount,
 		lastResumedAt: nowIso(),
 	};
-	await recordHistory(runDir, state, "orchestrator_resumed", `mode=${mode}, session-id=${sessionId}, resumedCount=${resumedCount}`);
+	await recordHistory(
+		runDir,
+		state,
+		"orchestrator_resumed",
+		`mode=${mode}, session-id=${sessionId}, resumedCount=${resumedCount}`,
+	);
 	await saveState(runDir, state);
 	return {
 		ok: true,
@@ -491,7 +609,10 @@ export async function recoverRunOnDisk({ config, runDir, forceKillStep = false }
 	const state = await loadState(runDir);
 	const target = recoveryPhaseFor(state);
 	if (!target) {
-		return { ok: false, error: `Cannot recover run ${state.runId}: phase "${state.phase}" is not an active phase (planning/implementing/auditing).` };
+		return {
+			ok: false,
+			error: `Cannot recover run ${state.runId}: phase "${state.phase}" is not an active phase (planning/implementing/auditing).`,
+		};
 	}
 	const active = state.activeStep;
 	if (active && !forceKillStep) {
@@ -512,7 +633,10 @@ export async function recoverRunOnDisk({ config, runDir, forceKillStep = false }
 			}
 		}
 		if (alive) {
-			return { ok: false, error: `Active step "${active.stepId}" (${active.roleName}) is still running. Use forceKillStep=true to terminate it and recover.` };
+			return {
+				ok: false,
+				error: `Active step "${active.stepId}" (${active.roleName}) is still running. Use forceKillStep=true to terminate it and recover.`,
+			};
 		}
 	}
 	if (active && forceKillStep) {
@@ -522,14 +646,24 @@ export async function recoverRunOnDisk({ config, runDir, forceKillStep = false }
 		// window. Kill only after verifying the window belongs to this run's tmux
 		// session, and always target it as <session>:<window>.
 		const stepSession = active.tmuxSession ?? state.tmuxSession;
-		if (active.tmuxWindowId && stepSession && isValidSession(stepSession) && windowBelongsToSession(config, stepSession, active.tmuxWindowId)) {
+		if (
+			active.tmuxWindowId &&
+			stepSession &&
+			isValidSession(stepSession) &&
+			windowBelongsToSession(config, stepSession, active.tmuxWindowId)
+		) {
 			killWindow(config, `${stepSession}:${active.tmuxWindowId}`);
 		}
 	}
 	const previousPhase = state.phase;
 	state.phase = target;
 	state.activeStep = null;
-	await recordHistory(runDir, state, "phase_recovered", `${previousPhase} -> ${target}${forceKillStep && active ? ` (killed step ${active.stepId})` : ""}`);
+	await recordHistory(
+		runDir,
+		state,
+		"phase_recovered",
+		`${previousPhase} -> ${target}${forceKillStep && active ? ` (killed step ${active.stepId})` : ""}`,
+	);
 	await saveState(runDir, state);
 	return { ok: true, runDir, state, recoveredFrom: previousPhase, phase: target };
 }
@@ -539,7 +673,13 @@ export async function recoverRunOnDisk({ config, runDir, forceKillStep = false }
  * (cg-<runId>) but keeps the orchestrator (orch-<runId>) so the user can
  * inspect/continue; killOrchestrator=true terminates both.
  */
-export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrchestrator = false, removeWorktree: removeWorktreeFlag } = {}) {
+export async function abortRunOnDisk({
+	config,
+	runDir,
+	killTmux = true,
+	killOrchestrator = false,
+	removeWorktree: removeWorktreeFlag,
+} = {}) {
 	if (!runDir || !existsSync(join(runDir, "state.json"))) {
 		return { ok: false, error: `No workflow run found at ${runDir ?? "?"}` };
 	}
@@ -556,7 +696,12 @@ export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrch
 		state.phase = "aborted";
 		state.blockedReason = state.blockedReason ?? "aborted by user";
 		state.activeStep = null;
-		await recordHistory(runDir, state, "aborted", `by user (killTmux=${killTmux}, killOrchestrator=${killOrchestrator})`);
+		await recordHistory(
+			runDir,
+			state,
+			"aborted",
+			`by user (killTmux=${killTmux}, killOrchestrator=${killOrchestrator})`,
+		);
 	}
 	state.activeStep = null;
 	await saveState(runDir, state);
@@ -587,19 +732,29 @@ export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrch
 	// --- Worktree cleanup (opt-in; the git branch ref is always preserved) ---
 	// true -> force, false -> never, omitted -> config.workspace.cleanupOnAbort.
 	const policy =
-		removeWorktreeFlag === true ? "force" : removeWorktreeFlag === false ? "never" : (config?.workspace?.cleanupOnAbort ?? "never");
+		removeWorktreeFlag === true
+			? "force"
+			: removeWorktreeFlag === false
+				? "never"
+				: (config?.workspace?.cleanupOnAbort ?? "never");
 	let worktree;
 	try {
 		const removed = removeRunWorktree({ config, state, force: removeWorktreeFlag === true, policy });
 		if (removed.ok) {
 			// Only log/skip when there IS a worktree; no_worktree means nothing to clean.
 			if (removed.reason !== "no_worktree") {
-				worktree = { removed: Boolean(removed.removed), skipped: Boolean(removed.skipped), ...(removed.reason ? { reason: removed.reason } : {}) };
+				worktree = {
+					removed: Boolean(removed.removed),
+					skipped: Boolean(removed.skipped),
+					...(removed.reason ? { reason: removed.reason } : {}),
+				};
 				await recordHistory(
 					runDir,
 					state,
 					removed.removed ? "worktree_removed" : "worktree_kept",
-					removed.removed ? `${removed.worktreePath} (branch ${state.workspace?.branch ?? "?"} kept)` : `${removed.reason ?? "policy"}: ${state.workspace?.worktreePath ?? "?"}`,
+					removed.removed
+						? `${removed.worktreePath} (branch ${state.workspace?.branch ?? "?"} kept)`
+						: `${removed.reason ?? "policy"}: ${state.workspace?.worktreePath ?? "?"}`,
 				);
 				// Persist state after recording worktree_kept so events.jsonl stays consistent.
 				await saveState(runDir, state);
@@ -616,4 +771,4 @@ export async function abortRunOnDisk({ config, runDir, killTmux = true, killOrch
 	return { ok: true, runDir, state, killed, ...(worktree ? { worktree } : {}) };
 }
 
-export { orchestratorSessionName, resolvePiBin, orchestratorModel };
+export { orchestratorModel, orchestratorSessionName, resolvePiBin };
