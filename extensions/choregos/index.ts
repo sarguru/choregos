@@ -24,7 +24,7 @@ import { readdir } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { loadConfig, type WorkflowConfig } from "./lib/config.js";
-import { formatTmuxAttach, tmuxRun } from "./lib/tmux.mjs";
+import { formatAttachCommand, tmuxRun } from "./lib/tmux.mjs";
 import {
 	abortWorkflow,
 	approvePlan,
@@ -359,7 +359,7 @@ The orchestrator is running in its own tmux session, independent of this launche
 You can close this launcher session now.`;
 				return { content: [{ type: "text", text }], details };
 			}
-			const text = `${warnText}Workflow run **${result.state?.runId}** started. Planner produced plan v${result.state?.planRevision} (${config.roles.planner.model}).${result.tmuxSession ? `\nWatch agents live: \`${formatTmuxAttach(config, result.tmuxSession)}\` (detach: Ctrl-b d)` : ""}
+			const text = `${warnText}Workflow run **${result.state?.runId}** started. Planner produced plan v${result.state?.planRevision} (${config.roles.planner.model}).${result.tmuxSession ? `\nWatch agents live: \`${formatAttachCommand(result.tmuxSession, config)}\` (detach: Ctrl-b d)` : ""}
 Artifacts: ${result.runDir}
 
 ---
@@ -568,7 +568,7 @@ ${result.nextHint ?? ""}`,
 			}
 			const reviewsText = formatReviewList(result.reviews ?? []);
 			const text = `Worker cycle ${result.workerCycle} finished (run ${result.state?.runId})${result.fallbackReview ? " — worker did not request review itself, so a fallback fresh-context review was run." : ""}.
-tmux session: ${result.state?.tmuxSession} (attach: ${formatTmuxAttach(config, result.state?.tmuxSession ?? "")})
+tmux session: ${result.state?.tmuxSession} (attach: ${formatAttachCommand(result.state?.tmuxSession ?? "", config)})
 ${workspaceLine ? `${workspaceLine}${divergenceNote}\n` : ""}Changed files: ${result.filesChanged?.length ? result.filesChanged.join(", ") : "(none detected)"}
 Diff: ${result.diffPath}
 
@@ -794,7 +794,7 @@ ${nextStep}`;
 					{
 						type: "text",
 						text: result.ok
-							? `Orchestrator resumed for run ${result.runId ? String(result.runId) : "?"} (${String(result.mode ?? "resume")}, resumedCount ${String(result.resumedCount ?? "?")}). Attach with: ${String(result.attachCommand ?? "tmux attach")}`
+							? `Orchestrator resumed for run ${result.runId ? String(result.runId) : "?"} (${String(result.mode ?? "resume")}, resumedCount ${String(result.resumedCount ?? "?")}). Attach with: ${String(result.attachCommand ?? (formatAttachCommand(String(result.orchestratorSession ?? ""), config) || "tmux -L choregos attach"))}`
 							: `workflow_resume failed: ${result.error}`,
 					},
 				],

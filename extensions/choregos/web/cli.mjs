@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "../lib/config-core.mjs";
 import { createRun, findRunDirById, runsRoot } from "../lib/state-core.mjs";
 import { spawnDetachedOrchestrator, resumeOrchestrator } from "../lib/orchestrator.mjs";
-import { formatTmuxAttach, resolveTmuxBin, tmuxSocketArgs } from "../lib/tmux.mjs";
+import { formatAttachCommand, resolveTmuxBin, tmuxSocketArgs } from "../lib/tmux.mjs";
 import { discoverWorkflows } from "./discovery.mjs";
 import { createViewerServer, viewerStatus } from "./server.mjs";
 
@@ -305,18 +305,10 @@ function openBrowser(url) {
 }
 
 /**
- * Attach command for a tmux target on the dedicated choregos socket
- * (`tmux -L <socket>`; never the user's default tmux server).
- */
-function attachCommandFor(config, target) {
-	return formatTmuxAttach(config, target);
-}
-
-/**
  * Sub-lines printed under a run row in `choregos ls` (reasons, worktree/branch,
- * orchestrator liveness, jump command). Exported for direct testing.
+ * orchestrator liveness, jump commands). Exported for direct testing.
  */
-export function formatRunDetails(run, config) {
+export function formatRunDetails(run, configOrSocket) {
 	const lines = [];
 	for (const reason of run.reasons ?? []) lines.push(`             └─ ${reason}`);
 	if (run.workspace?.isolated && run.workspace.worktreePath) {
@@ -330,8 +322,49 @@ export function formatRunDetails(run, config) {
 		lines.push(`             orchestrator: ${run.orchestrator.tmuxSession} (${run.orchestratorAlive ? "live" : "DEAD"})`);
 	}
 	if (run.primaryTmuxTarget) {
-		lines.push(`             jump: ${attachCommandFor(config, run.primaryTmuxTarget)}`);
+		lines.push(`             jump: ${formatAttachCommand(run.primaryTmuxTarget, configOrSocket)}`);
 	}
+	if (run.secondaryTmuxTarget) {
+		lines.push(`             jump (orch): ${formatAttachCommand(run.secondaryTmuxTarget, configOrSocket)}`);
+	}
+	return lines;
+}
+
+/**
+ * Format the complete `choregos ls` output (non-JSON mode).
+ * @param {Object} snapshot - discovery snapshot from discoverWorkflows()
+ * @param {Object|string} config - config object or socket name
+ * @returns {string[]} array of output lines
+ */
+export function formatLsOutput(snapshot, config) {
+	const socketArg = config ?? snapshot?.tmuxSocket;
+	const runs = snapshot?.runs ?? [];
+	const unlinked = snapshot?.unlinkedSessions ?? [];
+
+	if (!runs.length && !unlinked.length) {
+		return [`No workflow runs found under ${snapshot?.runsDir ?? ""}.`.trimEnd()];
+	}
+
+	const pad = (s, n) => String(s).padEnd(n);
+	const lines = [`${pad("HEALTH", 12)} ${pad("PHASE", 22)} ${pad("RUN", 22)} ${pad("PROJECT", 28)} TASK`];
+
+	for (const run of runs) {
+		const health = String(run.health ?? "").toUpperCase();
+		lines.push(
+			`${pad(health, 12)} ${pad(run.phase, 22)} ${pad(run.runId, 22)} ${pad(run.projectKey, 28)} ${String(run.task ?? "").slice(0, 80)}`,
+		);
+		for (const line of formatRunDetails(run, socketArg)) lines.push(line);
+	}
+
+	if (unlinked.length) {
+		lines.push("");
+		lines.push("Unlinked workflow tmux sessions:");
+		for (const s of unlinked) {
+			lines.push(`  - ${s.name}${s.wfRole ? ` (role=${s.wfRole})` : ""}${s.live ? " [live]" : " [dead]"}`);
+			lines.push(`    jump: ${formatAttachCommand(s.name, socketArg)}`);
+		}
+	}
+
 	return lines;
 }
 
@@ -343,24 +376,8 @@ async function cmdLs(argv) {
 		console.log(JSON.stringify(snapshot, null, 2));
 		return;
 	}
-	if (!snapshot.runs.length && !snapshot.unlinkedSessions.length) {
-		console.log(`No workflow runs found under ${snapshot.runsDir}.`);
-		return;
-	}
-	const pad = (s, n) => String(s).padEnd(n);
-	console.log(`${pad("HEALTH", 12)} ${pad("PHASE", 22)} ${pad("RUN", 22)} ${pad("PROJECT", 28)} TASK`);
-	for (const run of snapshot.runs) {
-		const health = run.health.toUpperCase();
-		console.log(
-			`${pad(health, 12)} ${pad(run.phase, 22)} ${pad(run.runId, 22)} ${pad(run.projectKey, 28)} ${run.task.slice(0, 80)}`,
-		);
-		for (const line of formatRunDetails(run, config)) console.log(line);
-	}
-	if (snapshot.unlinkedSessions.length) {
-		console.log("\nUnlinked workflow tmux sessions:");
-		for (const s of snapshot.unlinkedSessions) {
-			console.log(`  - ${s.name}${s.wfRole ? ` (role=${s.wfRole})` : ""}${s.live ? " [live]" : " [dead]"}`);
-		}
+	for (const line of formatLsOutput(snapshot, config)) {
+		console.log(line);
 	}
 }
 

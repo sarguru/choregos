@@ -8,6 +8,7 @@
  */
 import { spawnSync } from "node:child_process";
 import * as nodeHttp from "node:http";
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -286,6 +287,337 @@ export async function waitFor(predicate, timeoutMs = 5000, intervalMs = 100) {
 		await sleep(intervalMs);
 	}
 	return await predicate();
+}
+
+/**
+ * ============================== UI HELPER HARNESS ==============================
+ * Unit-test web/ui.html's real browser-module helpers outside a browser by
+ * extracting them from the <script type="module"> block and evaluating them
+ * inside stubbed DOM globals (document/window/navigator/toast).
+ */
+
+/** The <script type="module"> body of web/ui.html (throws when missing). */
+export function extractUiScript() {
+	const html = readFileSync(join(EXT_DIR, "web/ui.html"), "utf8");
+	const m = html.match(/<script type="module">([\s\S]*?)<\/script>/);
+	if (!m) throw new Error('web/ui.html must contain a <script type="module"> block');
+	return m[1];
+}
+
+/** Index of a top-level `function NAME(` or `async function NAME(` declaration. */
+function topLevelFnIndex(source, name) {
+	const re = new RegExp(`^(?:async\\s+)?function\\s+${name}\\s*\\(`, "m");
+	const m = re.exec(source);
+	return m ? m.index : -1;
+}
+
+/**
+ * End index (exclusive) of a function body: first brace-balanced closing brace,
+ * ignoring braces inside comments, string literals, and template literals
+ * (including `${...}` nested expressions and backticks inside them). Uses an
+ * explicit stack of template-literal nesting levels so `${` opens a new level
+ * whose braces count toward the balance.
+ */
+function braceBalancedEnd(source, start) {
+	let i = source.indexOf("{", start);
+	if (i === -1) return -1;
+	// Each stack entry: { kind: "code" | "template", depth }. Starts at -1 so the
+	// function body's own opening `{` brings it to 0 and its closing `}` returns.
+	const stack = [{ kind: "code", depth: -1 }];
+	while (i < source.length) {
+		const top = stack[stack.length - 1];
+		const ch = source[i];
+		if (top.kind === "template") {
+			if (ch === "\\") { i += 2; continue; }
+			if (ch === "`") { stack.pop(); i++; continue; }
+			if (ch === "$" && source[i + 1] === "{") {
+				stack.push({ kind: "code", depth: 0 });
+				i += 2;
+				continue;
+			}
+			i++;
+			continue;
+		}
+		// kind === "code"
+		if (ch === "/" && source[i + 1] === "/") {
+			const nl = source.indexOf("\n", i);
+			if (nl === -1) return -1;
+			i = nl;
+		} else if (ch === "/" && source[i + 1] === "*") {
+			const end = source.indexOf("*/", i + 2);
+			if (end === -1) return -1;
+			i = end + 1;
+		} else if (ch === "/") {
+			// Regex literal: scan to the closing unescaped `/` (bracket classes
+			// may contain `/`). Only when the previous code character makes a regex
+			// plausible (never treat division as a regex).
+			let j = i - 1;
+			while (j >= 0 && /\s/.test(source[j])) j--;
+			const prev = j >= 0 ? source[j] : "";
+			if (prev === "" || "(,=:[!&|?{};+-*%<>~^".includes(prev)) {
+				let k = i + 1;
+				let inClass = false;
+				while (k < source.length) {
+					const c3 = source[k];
+					if (c3 === "\\") { k += 2; continue; }
+					if (c3 === "[") inClass = true;
+					else if (c3 === "]") inClass = false;
+					else if (c3 === "/" && !inClass) break;
+					else if (c3 === "\n") break; // not a regex after all
+					k++;
+				}
+				if (k < source.length && source[k] === "/") { i = k + 1; continue; }
+			}
+			i++;
+		} else if (ch === '"' || ch === "'") {
+			i++;
+			while (i < source.length && source[i] !== ch) {
+				if (source[i] === "\\") i++;
+				i++;
+			}
+			i++;
+		} else if (ch === "`") {
+			stack.push({ kind: "template", depth: 0 });
+			i++;
+		} else if (ch === "{") {
+			top.depth++;
+			i++;
+		} else if (ch === "}") {
+			if (stack.length === 1) {
+				if (top.depth === 0) return i + 1; // closing the function body
+				top.depth--;
+			} else {
+				// Closing a `${...}` expression: pop back into the template level.
+				if (top.depth === 0) stack.pop();
+				else top.depth--;
+			}
+			i++;
+		} else {
+			i++;
+		}
+	}
+	return -1;
+}
+
+/** Fresh call log for one ui.html helper harness instance. */
+function freshCallLog() {
+	return {
+		written: [],
+		toasts: [],
+		execCommandCalls: 0,
+		copiedText: null,
+		textareaRemoved: false,
+		selectionRestored: false,
+		rangesAdded: 0,
+	};
+}
+
+/**
+ * Evaluate web/ui.html's real browser-module helpers inside a stubbed DOM so the
+ * dashboard logic can be unit-tested outside a browser.
+ *
+ * opts: {
+ *   socket          - value for state.snapshot.tmuxSocket (undefined -> "choregos" default)
+ *   clipboard       - "present" | "absent" (navigator.clipboard === undefined, as over
+ *                     non-secure HTTP) | "reject" (writeText rejects NotAllowedError)
+ *                     | "no-navigator" (typeof navigator === "undefined")
+ *   execCommandOk   - true | false | "throw" (document.execCommand behavior)
+ * }
+ * Returns { attachCommandFor, parsePaneTarget, shQuote, tmuxSocket,
+ *           fallbackCopyText, copyText(text) -> { threw, returned, calls } }.
+ */
+export async function loadUiHelpers(opts = {}) {
+	const isSecureContext = opts.isSecureContext === true;
+	const clipboardMode = opts.clipboard ?? "present";
+	const execCommandOk = opts.execCommandOk !== false && opts.execCommandOk !== "throw" ? true : opts.execCommandOk;
+	// Literal injected into the prelude: `true` / `false` / `"throw"`.
+	const execLiteral = execCommandOk === "throw" ? '"throw"' : String(execCommandOk === true);
+	const socket = opts.socket;
+	const calls = freshCallLog();
+
+	const source = extractUiScript();
+	// Extract the SOCKET_RE constant declaration (a single line; brace scanning
+	// does not apply to regex literals like {0,63} inside it).
+	const sockReLine = source.match(/^const SOCKET_RE = .*$/m);
+	if (!sockReLine) throw new Error("web/ui.html must define const SOCKET_RE");
+	const wanted = ["tmuxSocket", "shQuote", "attachCommandFor", "fallbackCopyText", "copyText", "parsePaneTarget"];
+	const blocks = [sockReLine[0]];
+	for (const name of wanted) {
+		const idx = topLevelFnIndex(source, name);
+		if (idx === -1) throw new Error(`web/ui.html must define function ${name}()`);
+		const end = braceBalancedEnd(source, idx);
+		if (end === -1) throw new Error(`web/ui.html: could not find the end of ${name}()`);
+		blocks.push(source.slice(idx, end));
+	}
+
+	const dir = makeTempDir("wf-uihelpers-");
+	const file = join(dir, `ui-helpers-${randomBytes(4).toString("hex")}.mjs`);
+	writeFileSync(
+		file,
+		`${blocks.join("\n\n")}\nglobalThis.__ui = { tmuxSocket, shQuote, attachCommandFor, fallbackCopyText, parsePaneTarget, copyText };\n`,
+	);
+
+	// Stub DOM factories live HERE (not in the module prelude) because they must
+	// exist before the extracted module code is imported and invoked.
+	const makeStubDoc = () => {
+		let lastTextarea = null;
+		return {
+			createElement(tag) {
+				const node = {
+					tag,
+					style: {},
+					attrs: {},
+					setAttribute(k, v) {
+						this.attrs[k] = v;
+					},
+					append() {},
+					remove() {
+						if (lastTextarea === node) calls.textareaRemoved = true;
+					},
+					focus() {},
+					select() {},
+					setSelectionRange(a, b) {
+						this.range = [a, b];
+					},
+				};
+				let v = "";
+				Object.defineProperty(node, "value", { get: () => v, set: (nv) => {
+					v = String(nv);
+				} });
+				if (tag === "textarea") lastTextarea = node;
+				return node;
+			},
+			body: { append() {} },
+			execCommand(name) {
+				if (name !== "copy") return false;
+				calls.execCommandCalls++;
+				calls.copiedText = lastTextarea ? lastTextarea.value : null;
+				if (execLiteral === '"throw"') throw new Error("execCommand copy exploded");
+				return execLiteral === "true";
+			},
+		};
+	};
+	const makeStubWindow = () => ({
+		isSecureContext,
+		getSelection() {
+			return {
+				rangeCount: 1,
+				getRangeAt() {
+					return { cloneRange() {
+						return { __saved: true };
+					} };
+				},
+				removeAllRanges() {},
+				addRange() {
+					calls.rangesAdded++;
+					calls.selectionRestored = true;
+				},
+			};
+		},
+	});
+
+	// Install stubs before import (module body runs the extracted code paths).
+	const installStubs = () => {
+		// tmuxSocket() reads `state.snapshot?.tmuxSocket`; install it per call so the
+		// configured socket is visible even after module-load cleanup.
+		globalThis.state = { snapshot: socket === undefined ? null : { tmuxSocket: socket } };
+		globalThis.document = makeStubDoc();
+		globalThis.window = makeStubWindow();
+		const navValue =
+			clipboardMode === "no-navigator"
+				? undefined
+				: clipboardMode === "absent"
+					? { clipboard: undefined }
+					: clipboardMode === "reject"
+						? { clipboard: { writeText: async (t) => { calls.written.push(t); const e = new Error("NotAllowedError: write failed"); e.name = "NotAllowedError"; throw e; } } }
+						: { clipboard: { writeText: async (t) => { calls.written.push(t); } } };
+		Object.defineProperty(globalThis, "navigator", { configurable: true, value: navValue });
+	};
+	const restoreGlobals = (saved) => {
+		delete globalThis.state;
+		for (const key of ["document", "window"]) {
+			if (saved[key] === undefined) delete globalThis[key];
+			else globalThis[key] = saved[key];
+		}
+		if (saved.navigator) Object.defineProperty(globalThis, "navigator", saved.navigator);
+		else delete globalThis.navigator;
+		delete globalThis.toast;
+	};
+
+	const saved = {
+		document: globalThis.document,
+		window: globalThis.window,
+		navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+	};
+	let mod;
+	try {
+		installStubs();
+		globalThis.toast = (message) => calls.toasts.push(String(message));
+		// Unique module URL per instance: Node must never hand back a cached copy.
+		mod = await import(`${pathToFileURL(file).href}?v=${randomBytes(4).toString("hex")}`);
+	} finally {
+		restoreGlobals(saved);
+		cleanupDir(dir);
+	}
+	const api = globalThis.__ui ?? mod?.__ui;
+	delete globalThis.__ui;
+
+	const run = async (fn) => {
+		const saved2 = {
+			document: globalThis.document,
+			window: globalThis.window,
+			navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+		};
+		try {
+			installStubs();
+			globalThis.toast = (message) => calls.toasts.push(String(message));
+			return await fn();
+		} finally {
+			restoreGlobals(saved2);
+		}
+	};
+
+	return {
+		calls,
+		isSecureContext,
+		clipboardMode,
+		tmuxSocket: (override) => {
+			globalThis.state = { snapshot: socket === undefined ? null : { tmuxSocket: socket } };
+			try {
+				return api.tmuxSocket(override);
+			} finally {
+				delete globalThis.state;
+			}
+		},
+		shQuote: (value) => api.shQuote(value),
+		attachCommandFor: (target, override) => {
+			globalThis.state = { snapshot: socket === undefined ? null : { tmuxSocket: socket } };
+			try {
+				return api.attachCommandFor(target, override);
+			} finally {
+				delete globalThis.state;
+			}
+		},
+		parsePaneTarget: (target) => api.parsePaneTarget(target),
+		fallbackCopyText: (text) =>
+			run(() => {
+				try {
+					const returned = api.fallbackCopyText(text);
+					return { threw: false, returned, calls };
+				} catch (error) {
+					return { threw: true, error: String(error), calls };
+				}
+			}),
+		copyText: (text) =>
+			run(async () => {
+				try {
+					const returned = await api.copyText(text);
+					return { threw: false, returned, calls };
+				} catch (error) {
+					return { threw: true, error: error instanceof Error ? error.stack ?? String(error) : String(error), calls };
+				}
+			}),
+	};
 }
 
 /** Minimal HTTP request helper that allows custom Host headers (undici forbids them). */

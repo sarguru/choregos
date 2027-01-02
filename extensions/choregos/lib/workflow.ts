@@ -22,7 +22,7 @@ import {
 	type PlannerStructured,
 } from "./prompts.js";
 import { killTmuxSession, runStep, type StepResult } from "./runner.js";
-import { formatTmuxAttach, resolveTmuxBin, tmuxRun } from "./tmux.mjs";
+import { formatAttachCommand, resolveTmuxBin, tmuxRun } from "./tmux.mjs";
 import {
 	abortRunOnDisk,
 	recoverRunOnDisk,
@@ -1432,7 +1432,7 @@ export async function workflowStatus(opts: {
 	if (divergence) lines.push(divergence);
 	if (state.orchestrator?.tmuxSession) {
 		const orch = state.orchestrator;
-		lines.push(`Orchestrator: ${orch.tmuxSession} (attach: ${formatTmuxAttach(opts.config, orch.tmuxSession)}; pid ${orch.pid}${orch.resumedCount ? `, resumed ${orch.resumedCount}x` : ""})`);
+		lines.push(`Orchestrator: ${orch.tmuxSession} (attach: ${formatAttachCommand(orch.tmuxSession, opts.config)}; pid ${orch.pid}${orch.resumedCount ? `, resumed ${orch.resumedCount}x` : ""})`);
 	} else if (state.orchestrator?.launchMode === "inline") {
 		lines.push(`Orchestrator: inline in the launching pi session (pid ${state.orchestrator.pid ?? "?"})`);
 	}
@@ -1440,7 +1440,7 @@ export async function workflowStatus(opts: {
 		lines.push(`Active step: ${state.activeStep.roleName} ${state.activeStep.stepId} (window ${state.activeStep.tmuxWindow ?? "?"}, deadline ${state.activeStep.deadlineAt})`);
 	}
 	if (opts.config.tmux.enabled) {
-		lines.push(`tmux session: ${state.tmuxSession} (attach with: ${formatTmuxAttach(opts.config, state.tmuxSession)})`);
+		lines.push(`tmux session: ${state.tmuxSession} (attach with: ${formatAttachCommand(state.tmuxSession, opts.config)})`);
 	}
 	try {
 		const res = tmuxRun(opts.config, ["list-windows", "-t", `=${state.tmuxSession}`, "-F", "  #{window_name}"]);

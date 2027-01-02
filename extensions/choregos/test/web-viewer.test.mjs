@@ -1171,6 +1171,328 @@ test("choregos ls prints the worktree branch line for isolated runs", async () =
 });
 
 // ---------------------------------------------------------------------------
+// Scenario 3: `choregos ls` standalone jump lines + discovery attachCommand fields.
+// ---------------------------------------------------------------------------
+
+test("formatLsOutput prints standalone single-quoted jump lines beside worktree details", async () => {
+	const cli = await import("../web/cli.mjs");
+	const snapshot = {
+		runsDir: "/tmp/fake-runs",
+		tmuxSocket: "choregos",
+		runs: [
+			{
+				runId: "r1",
+				projectKey: "proj",
+				task: "first task description here",
+				health: "running",
+				phase: "implementing",
+				reasons: [],
+				primaryTmuxTarget: "cg-r1:@5",
+				secondaryTmuxTarget: "orch-r1",
+				workspace: { isolated: true, branch: "choregos/r1", worktreePath: "/repo/.choregos/worktrees/r1", exists: true },
+				orchestrator: { tmuxSession: "orch-r1" },
+				orchestratorAlive: true,
+			},
+			{
+				runId: "r2",
+				projectKey: "proj",
+				task: "second task",
+				health: "needs_input",
+				phase: "awaiting_plan_approval",
+				reasons: ["Waiting for plan approval in the orchestrator session"],
+				primaryTmuxTarget: "orch-r2",
+			},
+		],
+		unlinkedSessions: [{ name: "=weird-orphan", live: true }],
+	};
+
+	const lines = cli.formatLsOutput(snapshot);
+	const text = lines.join("\n");
+	// Worktree details preserved.
+	assert.match(text, /worktree: choregos\/r1 @ \/repo\/\.choregos\/worktrees\/r1/);
+	// Standalone primary jump line (no trailing annotations).
+	assert.ok(lines.includes("             jump: tmux -L choregos select-window -t '=cg-r1:@5' && tmux -L choregos attach -t '=cg-r1'"), `primary jump line missing: ${JSON.stringify(lines)}`);
+	// Standalone secondary jump line.
+	assert.ok(lines.includes("             jump (orch): tmux -L choregos attach -t '=orch-r1'"), `secondary jump line missing: ${JSON.stringify(lines)}`);
+	// Approval-waiting run's orchestrator jump.
+	assert.ok(lines.includes("             jump: tmux -L choregos attach -t '=orch-r2'"), `r2 jump line missing: ${JSON.stringify(lines)}`);
+	// Unlinked session indented jump line with NO trailing [live]/(role=...) text.
+	assert.ok(lines.includes("    jump: tmux -L choregos attach -t '==weird-orphan'"), `unlinked jump line missing: ${JSON.stringify(lines)}`);
+	for (const l of lines.filter((x) => x.includes("jump:"))) {
+		assert.ok(!/\[live\]|\(role=/.test(l), `jump lines must not carry trailing metadata: ${l}`);
+	}
+
+	// Custom socket from the snapshot is respected when no config is passed.
+	const custom = cli.formatLsOutput({ ...snapshot, tmuxSocket: "custom-sock" });
+	assert.ok(custom.join("\n").includes("tmux -L custom-sock attach -t '=orch-r2'"), `custom socket expected: ${JSON.stringify(custom)}`);
+
+	// Empty snapshot.
+	const empty = cli.formatLsOutput({ runsDir: "/tmp/fake-runs", runs: [], unlinkedSessions: [] });
+	assert.equal(empty.length, 1);
+	assert.match(empty[0], /No workflow runs found under \/tmp\/fake-runs\./);
+
+	// Explicit config socket wins over the snapshot socket.
+	const cfg = cli.formatLsOutput(snapshot, { tmux: { socket: "cfg-sock" } });
+	assert.ok(cfg.join("\n").includes("tmux -L cfg-sock attach -t '=orch-r2'"));
+});
+
+test("discoverWorkflows enriches runs and unlinked sessions with attachCommand fields (--json safe)", async (t) => {
+	const { discoverWorkflows } = await import("../web/discovery.mjs");
+	const { formatAttachCommand } = await import("../lib/tmux.mjs");
+	const base = makeTempDir("wf-disc-attach-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(join(runs, "proj-attach", "run-a1"), { recursive: true });
+	writeFileSync(
+		join(runs, "proj-attach", "run-a1", "state.json"),
+		JSON.stringify({
+			version: 1,
+			runId: "run-a1",
+			task: "attach enrichment task",
+			cwd: "/tmp/fake-project",
+			createdAt: new Date().toISOString(),
+			updatedAt: new Date().toISOString(),
+			planRevision: 0,
+			auditCycles: 0,
+			workerCycles: 0,
+			workerRestarts: 0,
+			phase: "awaiting_plan_approval",
+			tmuxSession: "cg-run-a1",
+			orchestrator: { tmuxSession: "orch-run-a1", pid: 424242, launchMode: "detached" },
+		}),
+		"utf8",
+	);
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+	config.tmux.socket = "custom-disc";
+
+	const inventory = {
+		available: true,
+		sessions: [{ name: "orch-run-a1" }, { name: "=weird-orphan", wfRole: "worker" }],
+		windows: [],
+		panes: [{ sessionName: "orch-run-a1", windowId: "@1", paneId: "%1", paneDead: false }],
+		clients: [],
+	};
+	const snapshot = await discoverWorkflows({ config, inventory });
+	assert.equal(snapshot.tmuxSocket, "custom-disc");
+
+	const run = snapshot.runs.find((r) => r.runId === "run-a1");
+	assert.ok(run, "run must be discovered");
+	assert.equal(run.primaryTmuxTarget, "orch-run-a1");
+	assert.equal(run.attachCommand, formatAttachCommand("orch-run-a1", config));
+	assert.equal(run.secondaryAttachCommand, null, "no secondary target -> null");
+
+	const orphan = snapshot.unlinkedSessions.find((s) => s.name === "=weird-orphan");
+	assert.ok(orphan, "unlinked session must be present");
+	assert.equal(orphan.attachCommand, formatAttachCommand("=weird-orphan", config));
+
+	// --json path: JSON.stringify round-trips the enriched fields verbatim.
+	const json = JSON.parse(JSON.stringify(snapshot));
+	assert.equal(json.runs.find((r) => r.runId === "run-a1").attachCommand, run.attachCommand);
+	assert.equal(json.unlinkedSessions.find((s) => s.name === "=weird-orphan").attachCommand, orphan.attachCommand);
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 4: web/ui.html helper parity, parsePaneTarget, and resilient copyText.
+// ---------------------------------------------------------------------------
+
+test("web/ui.html attachCommandFor has byte-for-byte parity with lib/tmux.mjs formatAttachCommand", async () => {
+	const { loadUiHelpers } = await import("./helpers.mjs");
+	const { formatAttachCommand, shQuote } = await import("../lib/tmux.mjs");
+	const vectors = ["orch-1", "cg-1:@2", "=eq-start", "=eq-start:@2", "my session's $HOME *?[]", "-leading-dash", "$(touch /tmp/should-not-exist)", "cg-run:", "", null, ":@1"];
+
+	// Default socket.
+	const h = await loadUiHelpers({ isSecureContext: false, clipboard: "absent" });
+	for (const v of vectors) {
+		assert.equal(h.attachCommandFor(v), formatAttachCommand(v), `parity mismatch (default socket) for ${JSON.stringify(v)}`);
+	}
+	assert.equal(h.shQuote("a'b"), shQuote("a'b"), "shQuote parity with lib/tmux.mjs");
+	assert.equal(h.shQuote("plain"), "'plain'");
+
+	// Custom socket via state.snapshot.tmuxSocket.
+	const hc = await loadUiHelpers({ isSecureContext: false, clipboard: "absent", socket: "custom-sock" });
+	for (const v of vectors) {
+		assert.equal(hc.attachCommandFor(v), formatAttachCommand(v, "custom-sock"), `parity mismatch (custom socket) for ${JSON.stringify(v)}`);
+	}
+	// Invalid socket override falls back to choregos.
+	assert.equal(hc.attachCommandFor("orch-x", "../bad"), "tmux -L choregos attach -t '=orch-x'");
+	assert.equal(hc.attachCommandFor("orch-x", "other-sock"), formatAttachCommand("orch-x", "other-sock"));
+});
+
+test("web/ui.html parsePaneTarget splits on the first colon and strips a leading '='", async () => {
+	const { loadUiHelpers } = await import("./helpers.mjs");
+	const h = await loadUiHelpers({});
+	assert.equal(h.parsePaneTarget(null), null);
+	assert.equal(h.parsePaneTarget(""), null);
+	assert.deepEqual(h.parsePaneTarget("=eq"), { session: "eq", window: undefined });
+	assert.deepEqual(h.parsePaneTarget("cg-1:@1"), { session: "cg-1", window: "@1" });
+	assert.deepEqual(h.parsePaneTarget("=cg:a:b"), { session: "cg", window: "a:b" });
+	assert.deepEqual(h.parsePaneTarget("=cg-run:"), { session: "cg-run", window: undefined });
+});
+
+test("web/ui.html copyText never throws across secure, non-secure, rejecting, failing, and throwing modes", async () => {
+	const { loadUiHelpers } = await import("./helpers.mjs");
+
+	// (a) Secure context: async Clipboard API wins; execCommand untouched.
+	const a = await loadUiHelpers({ isSecureContext: true, clipboard: "present" });
+	const ra = await a.copyText("tmux -L choregos attach -t '=x'");
+	assert.equal(ra.threw, false);
+	assert.equal(ra.returned, true);
+	assert.deepEqual(ra.calls.written, ["tmux -L choregos attach -t '=x'"]);
+	assert.equal(ra.calls.execCommandCalls, 0);
+	assert.deepEqual(ra.calls.toasts, ["Copied: tmux -L choregos attach -t '=x'"]);
+
+	// (b) Non-secure HTTP with navigator.clipboard === undefined: synchronous
+	// execCommand fallback inside the gesture; textarea removed; selection restored.
+	const b = await loadUiHelpers({ isSecureContext: false, clipboard: "absent", execCommandOk: true });
+	const rb = await b.copyText("cmd-b");
+	assert.equal(rb.threw, false);
+	assert.equal(rb.returned, true);
+	assert.equal(rb.calls.execCommandCalls, 1);
+	assert.equal(rb.calls.copiedText, "cmd-b");
+	assert.equal(rb.calls.textareaRemoved, true);
+	assert.equal(rb.calls.selectionRestored, true);
+	assert.deepEqual(rb.calls.toasts, ["Copied: cmd-b"]);
+
+	// (c) writeText rejects (NotAllowedError): falls back to execCommand.
+	const c = await loadUiHelpers({ isSecureContext: true, clipboard: "reject", execCommandOk: true });
+	const rc = await c.copyText("cmd-c");
+	assert.equal(rc.threw, false);
+	assert.equal(rc.returned, true);
+	assert.equal(rc.calls.execCommandCalls, 1);
+
+	// (d) execCommand returns false: failure toast with the command inline.
+	const d = await loadUiHelpers({ isSecureContext: false, clipboard: "absent", execCommandOk: false });
+	const rd = await d.copyText("cmd-d");
+	assert.equal(rd.threw, false);
+	assert.equal(rd.returned, false);
+	assert.equal(rd.calls.textareaRemoved, true);
+	assert.match(rd.calls.toasts[0] ?? "", /^Copy failed — command: cmd-d$/);
+
+	// (e) execCommand THROWS: finally still removes the textarea and restores selection.
+	const e = await loadUiHelpers({ isSecureContext: false, clipboard: "absent", execCommandOk: "throw" });
+	const re = await e.copyText("cmd-e");
+	assert.equal(re.threw, false, "copyText must never throw");
+	assert.equal(re.returned, false);
+	assert.equal(re.calls.textareaRemoved, true, "textarea removal must run in finally");
+	assert.equal(re.calls.selectionRestored, true, "selection restore must run in finally");
+	assert.match(re.calls.toasts[0] ?? "", /^Copy failed — command: cmd-e$/);
+
+	// (f) Empty string: no-op, no toast.
+	const f = await loadUiHelpers({ isSecureContext: true, clipboard: "present" });
+	const rf = await f.copyText("");
+	assert.equal(rf.threw, false);
+	assert.equal(rf.returned, false);
+	assert.equal(rf.calls.toasts.length, 0);
+
+	// (g) typeof navigator === "undefined" must not throw either.
+	const g = await loadUiHelpers({ isSecureContext: false, clipboard: "no-navigator", execCommandOk: true });
+	const rg = await g.copyText("cmd-g");
+	assert.equal(rg.threw, false);
+	assert.equal(rg.returned, true);
+});
+
+test("web/ui.html source invariants: api() JSON errors, tmuxOpen verbs, parsePaneTarget usage, Phase 0 + PR #4 preserved", async () => {
+	const { extractUiScript } = await import("./helpers.mjs");
+	const src = extractUiScript();
+	// api() parses JSON { error } bodies cleanly while keeping the Phase 0 header.
+	assert.match(src, /if \(TOKEN\) headers\["X-WF-Token"\] = TOKEN;/);
+	assert.match(src, /typeof parsed\.error === "string"/);
+	// tmuxOpen distinguishes Focused vs Opened and surfaces result.note.
+	assert.match(src, /result\.detail === "focused" \? "Focused" : "Opened"/);
+	assert.match(src, /if \(result\.note\) \{ toast\(result\.note\); return; \}/);
+	// parsePaneTarget is used by the card Open buttons, drawer, and the "o" shortcut.
+	const uses = src.match(/parsePaneTarget\(/g) ?? [];
+	assert.ok(uses.length >= 6, `parsePaneTarget must be used consistently (found ${uses.length} references)`);
+	assert.match(src, /const t = parsePaneTarget\(state\.selected\.primaryTmuxTarget\);/);
+	// Phase 0 read-only badge + PR #4 worktree UI preserved.
+	assert.ok(src.includes('"#roBadge"') || src.includes("'#roBadge'") || src.includes("#roBadge"));
+	assert.match(src, /function workspacePill\(run\)/);
+	assert.ok(src.includes("removeWtChk"));
+	assert.ok(src.includes("r.workspace?.branch"), "worktree search fields preserved");
+	// copyText is used by Copy buttons everywhere.
+	assert.ok((src.match(/copyText\(attachCommandFor\(/g) ?? []).length >= 3, "Copy buttons must use copyText(attachCommandFor(...))");
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 6: POST /api/tmux/open security scoping and 404-vs-403 semantics
+// against a REAL isolated `-L choregos` tmux server.
+// ---------------------------------------------------------------------------
+
+test("POST /api/tmux/open: auth, workflow scoping, 404 vs 403, =session normalization, switch-client 409", async (t) => {
+	const { isolatedTmuxEnv } = await import("./helpers.mjs");
+	const tmuxEnv = isolatedTmuxEnv();
+	t.after(() => tmuxEnv.killServer());
+
+	// Workflow-managed sessions + one personal session on the isolated server.
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "orch-live", "sleep 300"]).status, 0);
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "cg-live", "-n", "cgwin", "sleep 300"]).status, 0);
+	assert.equal(tmuxEnv.tmux(["new-session", "-d", "-s", "personal-dev", "-n", "personalwin", "sleep 300"]).status, 0);
+
+	const base = makeTempDir("wf-openapi-");
+	t.after(() => cleanupDir(base));
+	const runs = join(base, "runs");
+	mkdirSync(runs, { recursive: true });
+
+	const config = defaultConfig();
+	config.workflow.runsDir = runs;
+
+	const viewer = createViewerServer({ config, host: "127.0.0.1", port: 0 });
+	const info = await viewer.start();
+	t.after(() => viewer.stop());
+	const port = info.port;
+	const token = viewer.token;
+
+	const open = (body, headers = {}) =>
+		httpRequest(port, "/api/tmux/open", { method: "POST", headers: { "X-WF-Token": token, ...headers }, body });
+
+	// (1) Unauthenticated -> 403 (Phase 0 auth intact).
+	assert.equal((await httpRequest(port, "/api/tmux/open", { method: "POST", body: { session: "cg-live" } })).status, 403);
+
+	// (2) Personal (non-workflow) session -> 403.
+	assert.equal((await open({ session: "personal-dev" })).status, 403);
+
+	// (3) Workflow session + a window id belonging to ANOTHER session -> 403.
+	const winIds = tmuxEnv.tmux(["list-windows", "-a", "-F", "#{session_name}\t#{window_id}"]).stdout;
+	const cgWin = winIds.split("\n").find((l) => l.startsWith("cg-live\t"))?.split("\t")[1];
+	const personalWin = winIds.split("\n").find((l) => l.startsWith("personal-dev\t"))?.split("\t")[1];
+	assert.ok(cgWin && personalWin, `window ids expected: ${winIds}`);
+	assert.equal((await open({ session: "cg-live", window: personalWin })).status, 403);
+
+	// (4) Nonexistent session -> 404 JSON with a dedicated-socket attachCommand.
+	const r4 = await open({ session: "orch-dead" });
+	assert.equal(r4.status, 404);
+	const j4 = JSON.parse(r4.body);
+	assert.match(j4.error ?? "", /orch-dead/);
+	assert.equal(j4.attachCommand, "tmux -L choregos attach -t '=orch-dead'");
+
+	// (5) Missing @N window on a workflow-managed session -> 404 JSON + attachCommand.
+	const r5 = await open({ session: "cg-live", window: "@999" });
+	assert.equal(r5.status, 404);
+	const j5 = JSON.parse(r5.body);
+	assert.match(j5.error ?? "", /@999/);
+	assert.equal(j5.attachCommand, "tmux -L choregos attach -t '=cg-live'");
+
+	// (6) "=orch-live" (leading '=' normalized by the server) + switch-client ->
+	// 409 (no attached client on this headless server), NOT 400.
+	const r6 = await open({ session: "=orch-live", mode: "switch-client" });
+	assert.equal(r6.status, 409, `expected 409 for switch-client without a client: ${r6.status} ${r6.body}`);
+
+	// (7) cg-live + its own window with switch-client -> 409 as well.
+	const r7 = await open({ session: "cg-live", window: cgWin, mode: "switch-client" });
+	assert.equal(r7.status, 409, `expected 409: ${r7.status} ${r7.body}`);
+
+	// (8) Source-level: server reuses guard.inventory and passes guard.parsed.session.
+	const { readFileSync } = await import("node:fs");
+	const serverSrc = readFileSync(new URL("../web/server.mjs", import.meta.url), "utf8");
+	assert.match(serverSrc, /notFoundForMissingTarget: true/);
+	assert.match(serverSrc, /session: guard\.parsed\.session/);
+	assert.match(serverSrc, /inventory: guard\.inventory/);
+});
+
+
+// ---------------------------------------------------------------------------
 // Error sanitization tests: CodeQL js/stack-trace-exposure fix
 // ---------------------------------------------------------------------------
 
@@ -1298,7 +1620,7 @@ test("POST /api/tmux/send sanitizes tmux stderr and validation errors and logs s
 	);
 });
 
-test("POST /api/tmux/open sanitizes thrown errors, logs server-side, and preserves 409 conflict JSON", async (t) => {
+test("POST /api/tmux/open sanitizes invalid targets, logs server-side, and returns copyable 404s", async (t) => {
 	const base = makeTempDir("wf-err-sanitize-open-");
 	t.after(() => cleanupDir(base));
 	const runs = join(base, "runs");
@@ -1316,45 +1638,44 @@ test("POST /api/tmux/open sanitizes thrown errors, logs server-side, and preserv
 	const info = await viewer.start();
 	t.after(() => viewer.stop());
 
-	// (1) Invalid session format (throws before spawning osascript/open).
+	// (1) Invalid session format -> sanitized 403 (guard rejects before spawning).
 	const res1 = await httpRequest(info.port, "/api/tmux/open", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { session: "bad session SENTINEL_OPEN" },
+	});
+	assert.equal(res1.status, 403);
+	assert.equal(res1.body, "Forbidden: invalid tmux target");
+	assertNoLeaks(res1.body, ["SENTINEL_OPEN", "bad session", "invalid tmux session"]);
+
+	// (2) Invalid window format -> sanitized 403.
+	const res2 = await httpRequest(info.port, "/api/tmux/open", {
+		method: "POST",
+		headers: { "X-WF-Token": viewer.token },
+		body: { session: "cg-run-err", window: "bad/window/SENTINEL_WIN" },
+	});
+	assert.equal(res2.status, 403);
+	assert.equal(res2.body, "Forbidden: invalid tmux target");
+	assertNoLeaks(res2.body, ["SENTINEL_WIN", "bad/window", "invalid tmux window"]);
+
+	// (3) Leading '=' is normalized; a dead workflow session returns 404 JSON
+	// with a copyable attachCommand instead of leaking raw tmux stderr.
+	const res3 = await httpRequest(info.port, "/api/tmux/open", {
 		method: "POST",
 		headers: { "X-WF-Token": viewer.token },
 		body: { session: "=cg-run-err" },
 	});
-	assert.equal(res1.status, 400);
-	assert.equal(res1.body, "Bad request");
-	assertNoLeaks(res1.body, ["=cg-run-err", "invalid tmux session"]);
-
-	// (2) Invalid window format.
-	const res2 = await httpRequest(info.port, "/api/tmux/open", {
-		method: "POST",
-		headers: { "X-WF-Token": viewer.token },
-		body: { session: "cg-run-err", window: 12345 },
-	});
-	assert.equal(res2.status, 400);
-	assert.equal(res2.body, "Bad request");
-	assertNoLeaks(res2.body, ["12345", "invalid tmux window"]);
-
-	// (3) switch-client mode with no attached clients (returns 409, not 500).
-	const res3 = await httpRequest(info.port, "/api/tmux/open", {
-		method: "POST",
-		headers: { "X-WF-Token": viewer.token },
-		body: { session: "cg-run-err", mode: "switch-client" },
-	});
-	assert.equal(res3.status, 409);
+	assert.equal(res3.status, 404);
 	const body3 = JSON.parse(res3.body);
-	assert.match(body3.error, /No attached tmux client to switch/);
+	assert.match(body3.error, /tmux server is not running/);
+	assert.equal(body3.attachCommand, "tmux -L choregos attach -t '=cg-run-err'");
+	assertNoLeaks(res3.body, ["secret-tmux-sock-42", "error connecting", "invalid tmux session"]);
 
-	// Errors from (1) and (2) logged server-side.
+	// Invalid parse errors from (1) and (2) logged server-side.
 	const logEntries = spy.calls.map((args) => args.join(" "));
 	assert.ok(
-		logEntries.some((entry) => entry.includes("viewer: tmux open failed:") && entry.includes("invalid tmux session")),
-		`expected log with invalid session error, got: ${logEntries.join(" | ")}`,
-	);
-	assert.ok(
-		logEntries.some((entry) => entry.includes("viewer: tmux open failed:") && entry.includes("invalid tmux window")),
-		`expected log with invalid window error, got: ${logEntries.join(" | ")}`,
+		logEntries.filter((entry) => entry.includes("viewer: invalid tmux target:")).length >= 2,
+		`expected guard logs for invalid session/window, got: ${logEntries.join(" | ")}`,
 	);
 });
 
