@@ -223,6 +223,10 @@ export function listTmuxInventory(config) {
 	for (const line of sess.stdout.split("\n")) {
 		if (!line.trim()) continue;
 		const [sessionId, name, role, runId, runDir, cwd, model] = line.split("\t");
+		// Defensive: in a C-locale environment (e.g. launchd without LANG) tmux may
+		// mangle tab separators in -F output, collapsing fields. Skip malformed lines
+		// instead of emitting entries with undefined names (which crash consumers).
+		if (!sessionId || !name) continue;
 		inventory.sessions.push({
 			sessionId,
 			name,
